@@ -1,0 +1,414 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fixturePdf, textWidth } from './fixtures/make-pdf.js';
+import {
+  prepare,
+  extractWords,
+  validateExtraction,
+  buildReview,
+  parseRef,
+  findText,
+  numbersIn,
+  valueAppearsIn,
+  normalizeText,
+  slugify,
+  isValidSlug,
+  exportData,
+  exportCsv,
+  formatValue,
+  checkSpec,
+} from '../src/index.js';
+import { openPdf } from '../src/pdf.js';
+
+let tmp;
+let pdfPath;
+let wordsDoc;
+const SLUG = 'fixture';
+
+before(async () => {
+  tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-extractor-test-'));
+  pdfPath = path.join(tmp, 'fixture.pdf');
+  await fs.writeFile(pdfPath, fixturePdf());
+  await prepare({ source: pdfPath, slug: SLUG, root: path.join(tmp, 'extractions') });
+  wordsDoc = JSON.parse(await fs.readFile(path.join(tmp, 'extractions', SLUG, 'words.json'), 'utf8'));
+});
+
+after(async () => {
+  await fs.rm(tmp, { recursive: true, force: true });
+});
+
+const page1 = () => wordsDoc.pages[0];
+const word = (p, t, nth = 0) => wordsDoc.pages[p - 1].words.filter((w) => w.t === t)[nth];
+
+// ------------------------------------------------------------------ word extraction
+
+test('splits runs into words in reading order with stable IDs', () => {
+  const texts = page1().words.map((w) => w.t);
+  assert.deepEqual(texts, [
+    'Deployment', 'table',
+    'Antenna', 'height', '30', 'm',
+    'Output', 'power', '46', '46', '46',
+    'Noise', 'figure', '5', 'dB', '(macro)',
+  ]);
+  page1().words.forEach((w, i) => assert.equal(w.i, i));
+});
+
+test('places words inside a run using glyph widths', () => {
+  const antenna = word(1, 'Antenna');
+  const height = word(1, 'height');
+  assert.ok(Math.abs(antenna.r[0] - 72) < 0.01, `Antenna x1 ${antenna.r[0]}`);
+  assert.ok(Math.abs(antenna.r[2] - (72 + textWidth('Antenna'))) < 0.3, `Antenna x2 ${antenna.r[2]}`);
+  const expected = 72 + textWidth('Antenna ');
+  assert.ok(Math.abs(height.r[0] - expected) < 0.3, `height x1 ${height.r[0]} vs ${expected}`);
+  // Vertical extent around the baseline (y=700, 12pt).
+  assert.ok(height.r[1] < 700 && height.r[1] > 695, `y1 ${height.r[1]}`);
+  assert.ok(height.r[3] > 707 && height.r[3] < 713, `y2 ${height.r[3]}`);
+});
+
+test('identical values in different columns get distinct positions', () => {
+  const xs = [0, 1, 2].map((n) => word(1, '46', n).r[0]);
+  assert.deepEqual(xs.map(Math.round), [250, 350, 450]);
+});
+
+test('groups words into lines', () => {
+  const lines = page1().lines;
+  assert.equal(lines.length, 4);
+  assert.deepEqual(lines[2].w, [6, 10]); // Output power 46 46 46
+});
+
+test('rotated page: boxes are in user space and map onto the rotated viewport', async () => {
+  const p2 = wordsDoc.pages[1];
+  assert.equal(p2.rotate, 90);
+  const w = p2.words.find((x) => x.t === '42');
+  assert.ok(w, 'word 42 on rotated page');
+  const x42 = 100 + textWidth('Rotated ');
+  assert.ok(Math.abs(w.r[0] - x42) < 0.3);
+
+  // This is exactly what the viewer does with the box.
+  const doc = await openPdf(new Uint8Array(await fs.readFile(pdfPath)));
+  const page = await doc.getPage(2);
+  const vp = page.getViewport({ scale: 1 });
+  assert.equal(Math.round(vp.width), 842);
+  assert.equal(Math.round(vp.height), 595);
+  const [a, b] = vp.convertToViewportPoint(w.r[0], w.r[1]);
+  const [c, d] = vp.convertToViewportPoint(w.r[2], w.r[3]);
+  const left = Math.min(a, c);
+  const top = Math.min(b, d);
+  // 90° clockwise: user y becomes viewport x, user x becomes viewport y.
+  assert.ok(Math.abs(left - w.r[1]) < 0.5, `left ${left} vs ${w.r[1]}`);
+  assert.ok(Math.abs(top - w.r[0]) < 0.5, `top ${top} vs ${w.r[0]}`);
+  await doc.loadingTask.destroy();
+});
+
+test('prepare writes AI-readable text with IDs and column markers', async () => {
+  const txt = await fs.readFile(path.join(tmp, 'extractions', SLUG, 'text', 'page-001.txt'), 'utf8');
+  assert.match(txt, /Output\{6\} power\{7\} ┃@250 46\{8\} ┃@350 46\{9\} ┃@450 46\{10\}/);
+});
+
+test('prepare refuses to silently replace a different PDF under the same slug', async () => {
+  const other = path.join(tmp, 'other.pdf');
+  const bytes = fixturePdf();
+  bytes[bytes.length - 2] = 0x20; // still a PDF, different hash
+  await fs.writeFile(other, bytes);
+  await assert.rejects(prepare({ source: other, slug: SLUG, root: path.join(tmp, 'extractions') }), /different PDF/);
+});
+
+// ------------------------------------------------------------------ references & text
+
+test('parseRef', () => {
+  assert.deepEqual(parseRef('p3:10'), { page: 3, from: 10, toPage: 3, to: 10 });
+  assert.deepEqual(parseRef('p3:10-12'), { page: 3, from: 10, toPage: 3, to: 12 });
+  assert.deepEqual(parseRef('p3:10-p4:2'), { page: 3, from: 10, toPage: 4, to: 2 });
+  assert.throws(() => parseRef('3:10'), /Malformed/);
+});
+
+test('numbersIn handles minus signs, ranges, slashes and thousands', () => {
+  assert.deepEqual(numbersIn('–9 dBm'), [-9]);
+  assert.deepEqual(numbersIn('1-3 per urban'), [1, 3]);
+  assert.deepEqual(numbersIn('43/46/46 dBm'), [43, 46, 46]);
+  assert.deepEqual(numbersIn('400-6 000 MHz'), [400, 6000]);
+  assert.deepEqual(numbersIn('0.17/5 MHz'), [0.17, 5]);
+});
+
+test('valueAppearsIn', () => {
+  assert.ok(valueAppearsIn(46, '43/46/46 dBm'));
+  assert.ok(!valueAppearsIn(45, '43/46/46 dBm'));
+  assert.ok(valueAppearsIn(-6, '–6 dB'));
+  assert.ok(valueAppearsIn('Linear/±45 degrees', 'Linear/±45 degrees'));
+  assert.ok(valueAppearsIn(['a = 1', 'b = 2'], 'a = 1 b = 2'));
+  assert.equal(normalizeText('  “Quoted”  –  text '), '"quoted" - text');
+});
+
+test('slugs', () => {
+  assert.equal(slugify('R-REP-M.2292-2014-PDF-E.pdf'), 'r-rep-m-2292-2014-pdf-e');
+  assert.ok(isValidSlug('abc-1.2'));
+  assert.ok(!isValidSlug('../etc'));
+  assert.ok(!isValidSlug('A'));
+});
+
+test('findText returns minimal citable runs', () => {
+  const hits = findText(wordsDoc, '46');
+  assert.deepEqual(hits.map((h) => h.ref), ['p1:8', 'p1:9', 'p1:10']);
+  const multi = findText(wordsDoc, 'antenna height');
+  assert.equal(multi[0].ref, 'p1:2-3');
+  assert.equal(findText(wordsDoc, 'nothing like this').length, 0);
+});
+
+// ------------------------------------------------------------------ validation
+
+// Declares one field per attribute (number unless overridden in `types`).
+function review(attributes, types = {}) {
+  const fields = [];
+  for (const a of attributes) {
+    if (fields.some((f) => f.id === a.id)) continue;
+    fields.push({ id: a.id, name: a.name ?? a.id, type: 'number', ...(a.unit ? { unit: a.unit } : {}), ...types[a.id] });
+  }
+  const { review, errors } = buildReview(wordsDoc, { title: 't', fields, records: [{ id: 'r', label: 'R', attributes }] });
+  return { attrs: review.records[0].attributes, errors, summary: review.summary, review };
+}
+
+test('verified: value literally in the cited words, quote matches', () => {
+  const { attrs, errors } = review([
+    {
+      id: 'h',
+      name: 'Antenna height',
+      value: 30,
+      unit: 'm',
+      sources: [
+        { role: 'value', words: 'p1:4-5', quote: '30 m' },
+        { role: 'context', words: 'p1:2-3', quote: 'Antenna height' },
+      ],
+    },
+  ]);
+  assert.deepEqual(errors, []);
+  assert.equal(attrs[0].status, 'verified');
+  assert.equal(attrs[0].sources[0].rects.length, 1); // two words on one line → one box
+  assert.equal(attrs[0].sources[0].rects[0].page, 1);
+});
+
+test('each of three identical cells resolves to its own box', () => {
+  const { attrs } = review(
+    ['p1:8', 'p1:9', 'p1:10'].map((w, i) => ({ id: `c${i}`, name: `col ${i}`, value: 46, sources: [{ words: w, quote: '46' }] })),
+  );
+  const lefts = attrs.map((a) => Math.round(a.sources[0].rects[0].r[0]));
+  assert.deepEqual(lefts, [250, 350, 450]);
+  assert.ok(attrs.every((a) => a.status === 'verified'));
+});
+
+test('flagged: quote does not match the cited words (wrong ID or hallucinated text)', () => {
+  const { attrs } = review([{ id: 'x', name: 'power', value: 46, sources: [{ words: 'p1:4', quote: '46' }] }]);
+  assert.equal(attrs[0].status, 'flagged');
+  assert.equal(attrs[0].sources[0].status, 'quote_mismatch');
+  assert.match(attrs[0].issues[0], /does not match/);
+});
+
+test('flagged: value not in the cited text and no note', () => {
+  const { attrs } = review([{ id: 'x', name: 'power', value: 47, sources: [{ words: 'p1:8', quote: '46' }] }]);
+  assert.equal(attrs[0].status, 'flagged');
+  assert.match(attrs[0].issues[0], /does not appear/);
+});
+
+test('derived: value computed from cited text, with a note', () => {
+  const { attrs } = review([
+    { id: 'x', name: 'power (W)', value: 39.8, unit: 'W', note: '46 dBm = 10^(46/10) mW ≈ 39.8 W', sources: [{ words: 'p1:8', quote: '46' }] },
+  ]);
+  assert.equal(attrs[0].status, 'derived');
+});
+
+test('derived flag forces review even when the value is literal; requires a note', () => {
+  let { attrs } = review([{ id: 'x', name: 'nf', value: 5, derived: true, note: 'mapped macro → 5 dB', sources: [{ words: 'p1:13-15', quote: '5 dB (macro)' }] }]);
+  assert.equal(attrs[0].status, 'derived');
+  ({ attrs } = review([{ id: 'x', name: 'nf', value: 5, derived: true, sources: [{ words: 'p1:13-15', quote: '5 dB (macro)' }] }]));
+  assert.equal(attrs[0].status, 'flagged');
+});
+
+test('not_found and broken references', () => {
+  const { attrs, summary } = review([
+    { id: 'nf', name: 'Missing', status: 'not_found', note: 'not in the document' },
+    { id: 'bad', name: 'Bad', value: 1, sources: [{ words: 'p1:999', quote: '1' }] },
+    { id: 'bad2', name: 'Bad page', value: 1, sources: [{ words: 'p9:1', quote: '1' }] },
+    { id: 'none', name: 'No sources', value: 1 },
+  ]);
+  assert.deepEqual(attrs.map((a) => a.status), ['not_found', 'flagged', 'flagged', 'flagged']);
+  assert.equal(attrs[1].sources[0].status, 'bad_reference');
+  assert.equal(summary.not_found, 1);
+  assert.equal(summary.flagged, 3);
+});
+
+test('structural errors are reported', () => {
+  const { errors } = buildReview(wordsDoc, {
+    fields: [{ id: 'x', name: 'n', type: 'number' }],
+    records: [
+      { id: 'a', attributes: [{ id: 'x', name: 'n', value: 1, status: 'verified', sources: [] }, { id: 'x', name: 'dup' }] },
+      { id: 'a', label: 'dup record', attributes: [] },
+    ],
+  });
+  assert.ok(errors.some((e) => /missing "label"/.test(e)));
+  assert.ok(errors.some((e) => /duplicate attribute id/.test(e)));
+  assert.ok(errors.some((e) => /duplicate record id/.test(e)));
+  assert.ok(errors.some((e) => /"status" may only be "not_found"/.test(e)));
+  assert.ok(errors.some((e) => /field "x" is missing/.test(e))); // second record has no "x"
+});
+
+test('validateExtraction writes review.json and detects a swapped PDF', async () => {
+  const root = path.join(tmp, 'extractions');
+  const dir = path.join(root, SLUG);
+  await fs.writeFile(
+    path.join(dir, 'extraction.json'),
+    JSON.stringify({ title: 'Fixture', fields: [{ id: 'a', name: 'h', type: 'number', unit: 'm' }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', name: 'h', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] }),
+  );
+  const ok = await validateExtraction({ slug: SLUG, root });
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.review.summary.verified, 1);
+  assert.ok(await fs.stat(path.join(dir, 'review.json')));
+
+  const original = await fs.readFile(path.join(dir, 'source.pdf'));
+  const tampered = Buffer.from(original);
+  tampered[tampered.length - 2] = 0x20;
+  await fs.writeFile(path.join(dir, 'source.pdf'), tampered);
+  const bad = await validateExtraction({ slug: SLUG, root, write: false });
+  assert.ok(bad.errors.some((e) => /sha256 mismatch/.test(e)));
+  await fs.writeFile(path.join(dir, 'source.pdf'), original);
+});
+
+test('extractWords on raw bytes matches prepare output', async () => {
+  const r = await extractWords(new Uint8Array(await fs.readFile(pdfPath)));
+  assert.equal(r.numPages, 2);
+  assert.deepEqual(r.pages[0].words, wordsDoc.pages[0].words);
+});
+
+// ------------------------------------------------------------------ typed values
+
+const V = (words, quote) => ({ role: 'value', words, quote });
+
+test('fields are required and every attribute must be declared', () => {
+  let { errors } = buildReview(wordsDoc, { records: [{ id: 'r', label: 'R', attributes: [] }] });
+  assert.ok(errors.some((e) => /"fields" must be a non-empty array/.test(e)));
+  ({ errors } = buildReview(wordsDoc, {
+    fields: [{ id: 'h', name: 'h', type: 'number', unit: 'm' }],
+    records: [{ id: 'r', label: 'R', attributes: [{ id: 'h', value: 30, unit: 'km', sources: [V('p1:4-5', '30 m')] }, { id: 'zz', value: 1, sources: [] }] }],
+  }));
+  assert.ok(errors.some((e) => /"zz" is not declared/.test(e)));
+  assert.ok(errors.some((e) => /unit "km" differs from field "h" unit "m"/.test(e)));
+});
+
+test('bad field specs are structural errors', () => {
+  assert.match(checkSpec({ type: 'number', unit: 'dB (3-5 GHz)' })[0], /single token/);
+  assert.match(checkSpec({ type: 'enum' })[0], /needs "values"/);
+  assert.match(checkSpec({ type: 'enum', values: ['a'], unit: 'm' })[0], /only applies to number/);
+  assert.match(checkSpec({ type: 'float' })[0], /"type" must be one of/);
+  assert.match(checkSpec({ type: 'object', properties: { a: { type: 'nope' } } })[0], /properties\.a/);
+  assert.deepEqual(checkSpec({ type: 'range', of: 'integer', unit: 'cells/macro_cell', min: 0 }), []);
+});
+
+test('values must match their declared type', () => {
+  const { attrs } = review(
+    [
+      { id: 'str', value: '30 m', sources: [V('p1:4-5', '30 m')] },
+      { id: 'int', value: 30.5, sources: [V('p1:4-5', '30 m')], note: 'x' },
+      { id: 'max', value: 46, sources: [V('p1:8', '46')] },
+      { id: 'en', value: 'pico', sources: [V('p1:13-15', '5 dB (macro)')] },
+      { id: 'mul', value: 46, sources: [V('p1:8', '46')] },
+    ],
+    { int: { type: 'integer' }, max: { max: 43 }, en: { type: 'enum', values: ['macro', 'micro'] }, mul: { multiple: true } },
+  );
+  assert.ok(attrs.every((a) => a.status === 'flagged'), attrs.map((a) => a.status).join());
+  assert.match(attrs[0].issues[0], /must be a number/);
+  assert.match(attrs[1].issues[0], /must be an integer/);
+  assert.match(attrs[2].issues[0], /above the field maximum 43/);
+  assert.match(attrs[3].issues[0], /one of "macro", "micro"/);
+  assert.match(attrs[4].issues[0], /must be an array/);
+});
+
+test('typed values are checked literally against the cited text', () => {
+  const { attrs, errors } = review(
+    [
+      { id: 'en', value: 'macro', sources: [V('p1:13-15', '5 dB (macro)')] },
+      { id: 'rng', value: { min: 5, max: 30 }, sources: [V(['p1:4', 'p1:13'], '30 5')] },
+      { id: 'gt', value: { min: 30, max: null, minExclusive: true }, sources: [V('p1:4-5', '30 m')] },
+      { id: 'cols', value: [46, 46, 46], sources: [V('p1:8-10', '46 46 46')] },
+      { id: 'obj', value: { power: 46, nf: 5 }, sources: [V('p1:8', '46'), V('p1:13-14', '5 dB')] },
+      { id: 'ref', value: { document: 'Deployment table' }, sources: [V('p1:0-1', 'Deployment table')] },
+      { id: 'refx', value: { document: 'Deployment table', section: '9.9' }, sources: [V('p1:0-1', 'Deployment table')] },
+      { id: 'bool', value: true, sources: [V('p1:13-15', '5 dB (macro)')] },
+    ],
+    {
+      en: { type: 'enum', values: ['macro', 'micro'] },
+      rng: { type: 'range', of: 'integer', unit: 'dB' },
+      gt: { type: 'range', unit: 'm' },
+      cols: { multiple: true },
+      obj: { type: 'object', properties: { power: { type: 'number', unit: 'dBm' }, nf: { type: 'number', unit: 'dB' } } },
+      ref: { type: 'reference' },
+      refx: { type: 'reference' },
+      bool: { type: 'boolean' },
+    },
+  );
+  assert.deepEqual(errors, []);
+  assert.deepEqual(
+    attrs.map((a) => a.status),
+    ['verified', 'verified', 'verified', 'verified', 'verified', 'verified', 'flagged', 'flagged'],
+  );
+  assert.match(attrs[6].issues[0], /does not appear/); // section 9.9 is not in the text
+});
+
+test('range checks', () => {
+  const { attrs } = review(
+    [
+      { id: 'a', value: { min: 30, max: 5 }, sources: [V('p1:4-5', '30 m')], note: 'x' },
+      { id: 'b', value: { min: 0.5, max: 3 }, sources: [V('p1:4-5', '30 m')], note: 'x' },
+      { id: 'c', value: { min: null, max: null }, sources: [V('p1:4-5', '30 m')], note: 'x' },
+    ],
+    { a: { type: 'range' }, b: { type: 'range', of: 'integer' }, c: { type: 'range' } },
+  );
+  assert.match(attrs[0].issues[0], /min 30 > max 5/);
+  assert.match(attrs[1].issues[0], /must be an integer/);
+  assert.match(attrs[2].issues[0], /at least one/);
+});
+
+test('not_applicable: null value, needs a note or a cited cell', () => {
+  const { attrs, summary } = review([
+    { id: 'a', status: 'not_applicable', sources: [V('p1:13-15', '5 dB (macro)')] },
+    { id: 'b', status: 'not_applicable', note: 'omni antenna has no downtilt' },
+    { id: 'c', status: 'not_applicable' },
+    { id: 'd', status: 'not_applicable', value: 3, note: 'x' },
+    { id: 'e', status: 'not_found' },
+  ]);
+  assert.deepEqual(attrs.map((x) => x.status), ['not_applicable', 'not_applicable', 'flagged', 'flagged', 'flagged']);
+  assert.equal(summary.not_applicable, 2);
+});
+
+test('formatValue renders typed values', () => {
+  assert.equal(formatValue({ type: 'number', unit: 'dBm' }, 46), '46 dBm');
+  assert.equal(formatValue({ type: 'number', unit: '%' }, 50), '50%');
+  assert.equal(formatValue({ type: 'number', unit: 'deg', multiple: true }, [-45, 45]), '-45°, 45°');
+  assert.equal(formatValue({ type: 'number', unit: 'dBm', multiple: true }, [43, 46]), '43, 46 dBm');
+  assert.equal(formatValue({ type: 'range', unit: 'km' }, { min: 0.5, max: 5 }), '0.5–5 km');
+  assert.equal(formatValue({ type: 'range', unit: 'km' }, { min: 3, max: null, minExclusive: true }), '> 3 km');
+  assert.equal(formatValue({ type: 'range' }, { min: null, max: 1, maxExclusive: true }), '< 1');
+  assert.equal(
+    formatValue({ type: 'reference' }, { publisher: '3GPP', document: 'TS 36.104', version: '11.2.0', section: '6.6.2' }),
+    '3GPP TS 36.104 v11.2.0 § 6.6.2',
+  );
+  assert.equal(formatValue({ type: 'object', properties: { ka: { type: 'number' } } }, { ka: 0.7 }), 'ka = 0.7');
+});
+
+test('export: typed JSON values and flattened CSV', () => {
+  const { review: rv } = review(
+    [
+      { id: 'h', name: 'Height', value: 30, unit: 'm', sources: [V('p1:4-5', '30 m')] },
+      { id: 'rng', value: { min: 5, max: 30 }, sources: [V(['p1:4', 'p1:13'], '30 5')] },
+      { id: 'bad', value: 47, sources: [V('p1:8', '46')] },
+      { id: 'na', status: 'not_applicable', note: 'n/a here' },
+    ],
+    { rng: { type: 'range', unit: 'dB' } },
+  );
+  const data = exportData(rv);
+  assert.deepEqual(data.records[0].values, { h: 30, rng: { min: 5, max: 30 }, bad: null, na: null });
+  assert.deepEqual(data.records[0].status, { h: 'verified', rng: 'verified', bad: 'flagged', na: 'not_applicable' });
+  const [head, row] = exportCsv(rv).trim().split('\n');
+  assert.equal(head, 'record,group,label,h [m],rng.min [dB],rng.max [dB],rng.minExclusive,rng.maxExclusive,bad,na');
+  assert.equal(row, 'r,,R,30,5,30,false,false,,');
+});

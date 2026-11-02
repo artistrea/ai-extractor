@@ -1,0 +1,24 @@
+{
+  "name": "ai-extractor",
+  "version": "0.1.0",
+  "description": "Auditable structured-data extraction from PDFs: AI cites exact word positions, a viewer shows each value next to its highlighted source.",
+  "type": "module",
+  "license": "MIT",
+  "author": "artistreak",
+  "engines": { "node": ">=20" },
+  "bin": { "ai-extractor": "bin/ai-extractor.js" },
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./schema": "./schema/extraction.schema.json",
+    "./package.json": "./package.json"
+  },
+  "files": ["bin", "src", "viewer", "schema", "skills", ".claude-plugin", "main.js"],
+  "scripts": {
+    "start": "node main.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "pdfjs-dist": "^6.5.438"
+  }
+}

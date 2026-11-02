@@ -1,0 +1,4 @@
+node_modules/
+# Source documents and per-document working data never go in git.
+*.pdf
+extractions/

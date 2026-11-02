@@ -1,0 +1,14 @@
+{
+  "name": "ai-extractor",
+  "description": "Auditable PDF data extraction: AI cites exact word positions, a viewer shows every value next to its highlighted source.",
+  "owner": {
+    "name": "artistreak"
+  },
+  "plugins": [
+    {
+      "name": "ai-extractor",
+      "source": "./",
+      "description": "Auditable PDF data extraction skill + review viewer."
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "name": "ai-extractor",
+  "version": "0.1.0",
+  "description": "Extract structured data from PDFs with auditable, position-anchored citations and review it in a side-by-side viewer.",
+  "author": { "name": "artistreak" },
+  "license": "MIT",
+  "keywords": ["pdf", "extraction", "audit", "citations"]
+}
