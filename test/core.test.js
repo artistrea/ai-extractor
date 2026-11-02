@@ -19,7 +19,10 @@ import {
   exportData,
   exportCsv,
   formatValue,
-  checkSpec,
+  compileField,
+  describeType,
+  exportSchema,
+  createAjv,
 } from '../src/index.js';
 import { openPdf } from '../src/pdf.js';
 
@@ -159,12 +162,13 @@ test('findText returns minimal citable runs', () => {
 
 // ------------------------------------------------------------------ validation
 
-// Declares one field per attribute (number unless overridden in `types`).
-function review(attributes, types = {}) {
+// Declares one field per attribute ({"type": "number"} unless `schemas` gives another JSON Schema).
+function review(attributes, schemas = {}, units = {}) {
   const fields = [];
   for (const a of attributes) {
     if (fields.some((f) => f.id === a.id)) continue;
-    fields.push({ id: a.id, name: a.name ?? a.id, type: 'number', ...(a.unit ? { unit: a.unit } : {}), ...types[a.id] });
+    const unit = units[a.id] ?? a.unit;
+    fields.push({ id: a.id, name: a.name ?? a.id, ...(unit ? { unit } : {}), schema: schemas[a.id] ?? { type: 'number' } });
   }
   const { review, errors } = buildReview(wordsDoc, { title: 't', fields, records: [{ id: 'r', label: 'R', attributes }] });
   return { attrs: review.records[0].attributes, errors, summary: review.summary, review };
@@ -240,7 +244,7 @@ test('not_found and broken references', () => {
 
 test('structural errors are reported', () => {
   const { errors } = buildReview(wordsDoc, {
-    fields: [{ id: 'x', name: 'n', type: 'number' }],
+    fields: [{ id: 'x', name: 'n', schema: { type: 'number' } }],
     records: [
       { id: 'a', attributes: [{ id: 'x', name: 'n', value: 1, status: 'verified', sources: [] }, { id: 'x', name: 'dup' }] },
       { id: 'a', label: 'dup record', attributes: [] },
@@ -258,7 +262,7 @@ test('validateExtraction writes review.json and detects a swapped PDF', async ()
   const dir = path.join(root, SLUG);
   await fs.writeFile(
     path.join(dir, 'extraction.json'),
-    JSON.stringify({ title: 'Fixture', fields: [{ id: 'a', name: 'h', type: 'number', unit: 'm' }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', name: 'h', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] }),
+    JSON.stringify({ title: 'Fixture', fields: [{ id: 'a', name: 'h', unit: 'm', schema: { type: 'number' } }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', name: 'h', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] }),
   );
   const ok = await validateExtraction({ slug: SLUG, root });
   assert.deepEqual(ok.errors, []);
@@ -288,23 +292,36 @@ test('fields are required and every attribute must be declared', () => {
   let { errors } = buildReview(wordsDoc, { records: [{ id: 'r', label: 'R', attributes: [] }] });
   assert.ok(errors.some((e) => /"fields" must be a non-empty array/.test(e)));
   ({ errors } = buildReview(wordsDoc, {
-    fields: [{ id: 'h', name: 'h', type: 'number', unit: 'm' }],
+    fields: [{ id: 'h', name: 'h', unit: 'm', schema: { type: 'number' } }],
     records: [{ id: 'r', label: 'R', attributes: [{ id: 'h', value: 30, unit: 'km', sources: [V('p1:4-5', '30 m')] }, { id: 'zz', value: 1, sources: [] }] }],
   }));
   assert.ok(errors.some((e) => /"zz" is not declared/.test(e)));
   assert.ok(errors.some((e) => /unit "km" differs from field "h" unit "m"/.test(e)));
 });
 
-test('bad field specs are structural errors', () => {
-  assert.match(checkSpec({ type: 'number', unit: 'dB (3-5 GHz)' })[0], /single token/);
-  assert.match(checkSpec({ type: 'enum' })[0], /needs "values"/);
-  assert.match(checkSpec({ type: 'enum', values: ['a'], unit: 'm' })[0], /only applies to number/);
-  assert.match(checkSpec({ type: 'float' })[0], /"type" must be one of/);
-  assert.match(checkSpec({ type: 'object', properties: { a: { type: 'nope' } } })[0], /properties\.a/);
-  assert.deepEqual(checkSpec({ type: 'range', of: 'integer', unit: 'cells/macro_cell', min: 0 }), []);
+const RANGE = { $ref: 'ai-extractor:range' };
+const IRANGE = { $ref: 'ai-extractor:integer-range' };
+const REF = { $ref: 'ai-extractor:reference' };
+const ENUM = { enum: ['macro', 'micro'] };
+const NUMS = { type: 'array', minItems: 1, items: { type: 'number' } };
+
+test('bad field schemas are structural errors', () => {
+  const errs = (f) => compileField({ id: 'x', name: 'x', ...f }).errors;
+  assert.match(errs({ unit: 'dB (3-5 GHz)', schema: { type: 'number' } })[0], /single token/);
+  assert.match(errs({ unit: 'm', schema: ENUM })[0], /does not apply to a enum/);
+  assert.match(errs({ schema: { type: 'float' } })[0], /invalid schema/);
+  assert.match(errs({ schema: { type: 'number', minimun: 0 } })[0], /invalid schema: strict mode: unknown keyword: "minimun"/);
+  assert.match(errs({ schema: { $ref: 'ai-extractor:nope' } })[0], /can't resolve reference ai-extractor:nope/);
+  assert.match(errs({ schema: { type: 'object', properties: { p: { type: 'number', unit: 'd B' } } } })[0], /keyword "unit" value is invalid/);
+  assert.match(errs({ type: 'number' })[0], /unknown key "type"/);
+  assert.match(errs({})[0], /"schema" must be a JSON Schema object/);
+  assert.deepEqual(errs({ unit: 'cells/macro_cell', schema: { ...IRANGE, properties: { min: { minimum: 0 } } } }), []);
+  assert.deepEqual(errs({ unit: 'deg', schema: NUMS }), []);
+  const { errors } = buildReview(wordsDoc, { fields: [{ id: 'x', name: 'x', schema: { type: 'nope' } }], records: [] });
+  assert.match(errors[0], /^fields\[0\] \(x\): invalid schema/);
 });
 
-test('values must match their declared type', () => {
+test('values must match their field schema', () => {
   const { attrs } = review(
     [
       { id: 'str', value: '30 m', sources: [V('p1:4-5', '30 m')] },
@@ -312,15 +329,26 @@ test('values must match their declared type', () => {
       { id: 'max', value: 46, sources: [V('p1:8', '46')] },
       { id: 'en', value: 'pico', sources: [V('p1:13-15', '5 dB (macro)')] },
       { id: 'mul', value: 46, sources: [V('p1:8', '46')] },
+      { id: 'obj', value: { power: 46, extra: 1 }, sources: [V('p1:8', '46')] },
     ],
-    { int: { type: 'integer' }, max: { max: 43 }, en: { type: 'enum', values: ['macro', 'micro'] }, mul: { multiple: true } },
+    {
+      int: { type: 'integer' },
+      max: { type: 'number', maximum: 43 },
+      en: ENUM,
+      mul: NUMS,
+      obj: { type: 'object', additionalProperties: false, required: ['power', 'nf'], properties: { power: { type: 'number' }, nf: { type: 'number' } } },
+    },
   );
   assert.ok(attrs.every((a) => a.status === 'flagged'), attrs.map((a) => a.status).join());
-  assert.match(attrs[0].issues[0], /must be a number/);
-  assert.match(attrs[1].issues[0], /must be an integer/);
-  assert.match(attrs[2].issues[0], /above the field maximum 43/);
-  assert.match(attrs[3].issues[0], /one of "macro", "micro"/);
-  assert.match(attrs[4].issues[0], /must be an array/);
+  assert.equal(attrs[0].issues[0], 'value must be number (got "30 m") (type)');
+  assert.equal(attrs[1].issues[0], 'value must be integer (got 30.5) (type)');
+  assert.equal(attrs[2].issues[0], 'value must be <= 43 (maximum)');
+  assert.match(attrs[3].issues[0], /must be equal to one of the allowed values: "macro", "micro" \(got "pico"\) \(enum\)/);
+  assert.match(attrs[4].issues[0], /must be array/);
+  assert.deepEqual(attrs[5].issues, [
+    "value must have required property 'nf' (required)",
+    'value must NOT have additional properties ("extra") (additionalProperties)',
+  ]);
 });
 
 test('typed values are checked literally against the cited text', () => {
@@ -334,22 +362,27 @@ test('typed values are checked literally against the cited text', () => {
       { id: 'ref', value: { document: 'Deployment table' }, sources: [V('p1:0-1', 'Deployment table')] },
       { id: 'refx', value: { document: 'Deployment table', section: '9.9' }, sources: [V('p1:0-1', 'Deployment table')] },
       { id: 'bool', value: true, sources: [V('p1:13-15', '5 dB (macro)')] },
+      { id: 'any', value: { a: [46], b: 'macro' }, sources: [V('p1:8-15', '46 46 46 Noise figure 5 dB (macro)')] },
+      { id: 'loc', value: 46, sources: [V('p1:8', '46')] },
     ],
     {
-      en: { type: 'enum', values: ['macro', 'micro'] },
-      rng: { type: 'range', of: 'integer', unit: 'dB' },
-      gt: { type: 'range', unit: 'm' },
-      cols: { multiple: true },
+      en: ENUM,
+      rng: IRANGE,
+      gt: RANGE,
+      cols: NUMS,
       obj: { type: 'object', properties: { power: { type: 'number', unit: 'dBm' }, nf: { type: 'number', unit: 'dB' } } },
-      ref: { type: 'reference' },
-      refx: { type: 'reference' },
+      ref: REF,
+      refx: REF,
       bool: { type: 'boolean' },
+      any: { oneOf: [{ type: 'object' }, { type: 'string' }] },
+      loc: { $defs: { dbm: { type: 'number' } }, $ref: '#/$defs/dbm' },
     },
+    { rng: 'dB', gt: 'm' },
   );
   assert.deepEqual(errors, []);
   assert.deepEqual(
     attrs.map((a) => a.status),
-    ['verified', 'verified', 'verified', 'verified', 'verified', 'verified', 'flagged', 'flagged'],
+    ['verified', 'verified', 'verified', 'verified', 'verified', 'verified', 'flagged', 'flagged', 'verified', 'verified'],
   );
   assert.match(attrs[6].issues[0], /does not appear/); // section 9.9 is not in the text
 });
@@ -360,12 +393,17 @@ test('range checks', () => {
       { id: 'a', value: { min: 30, max: 5 }, sources: [V('p1:4-5', '30 m')], note: 'x' },
       { id: 'b', value: { min: 0.5, max: 3 }, sources: [V('p1:4-5', '30 m')], note: 'x' },
       { id: 'c', value: { min: null, max: null }, sources: [V('p1:4-5', '30 m')], note: 'x' },
+      { id: 'd', value: { min: -1, max: 3 }, sources: [V('p1:4-5', '30 m')], note: 'x' },
+      { id: 'e', value: [{ min: 2, max: 1 }], sources: [V('p1:4-5', '30 m')], note: 'x' },
     ],
-    { a: { type: 'range' }, b: { type: 'range', of: 'integer' }, c: { type: 'range' } },
+    { a: RANGE, b: IRANGE, c: RANGE, d: { ...RANGE, properties: { min: { minimum: 0 } } }, e: { type: 'array', items: RANGE } },
   );
-  assert.match(attrs[0].issues[0], /min 30 > max 5/);
-  assert.match(attrs[1].issues[0], /must be an integer/);
-  assert.match(attrs[2].issues[0], /at least one/);
+  assert.deepEqual(attrs[0].issues, ['value: min 30 > max 5']);
+  assert.match(attrs[1].issues[0], /value\.min must be integer/);
+  assert.match(attrs[2].issues[0], /must match a schema in anyOf: Interval .* at least one of min\/max must be a number.*\(anyOf\)$/);
+  assert.equal(attrs[2].issues.length, 1);
+  assert.deepEqual(attrs[3].issues, ['value.min must be >= 0 (minimum)']);
+  assert.deepEqual(attrs[4].issues, ['value[0]: min 2 > max 1']);
 });
 
 test('not_applicable: null value, needs a note or a cited cell', () => {
@@ -380,35 +418,61 @@ test('not_applicable: null value, needs a note or a cited cell', () => {
   assert.equal(summary.not_applicable, 2);
 });
 
-test('formatValue renders typed values', () => {
-  assert.equal(formatValue({ type: 'number', unit: 'dBm' }, 46), '46 dBm');
-  assert.equal(formatValue({ type: 'number', unit: '%' }, 50), '50%');
-  assert.equal(formatValue({ type: 'number', unit: 'deg', multiple: true }, [-45, 45]), '-45°, 45°');
-  assert.equal(formatValue({ type: 'number', unit: 'dBm', multiple: true }, [43, 46]), '43, 46 dBm');
-  assert.equal(formatValue({ type: 'range', unit: 'km' }, { min: 0.5, max: 5 }), '0.5–5 km');
-  assert.equal(formatValue({ type: 'range', unit: 'km' }, { min: 3, max: null, minExclusive: true }), '> 3 km');
-  assert.equal(formatValue({ type: 'range' }, { min: null, max: 1, maxExclusive: true }), '< 1');
-  assert.equal(
-    formatValue({ type: 'reference' }, { publisher: '3GPP', document: 'TS 36.104', version: '11.2.0', section: '6.6.2' }),
-    '3GPP TS 36.104 v11.2.0 § 6.6.2',
-  );
-  assert.equal(formatValue({ type: 'object', properties: { ka: { type: 'number' } } }, { ka: 0.7 }), 'ka = 0.7');
+test('formatValue / describeType read the schema', () => {
+  const F = (schema, unit) => ({ schema, ...(unit ? { unit } : {}) });
+  assert.equal(formatValue(F({ type: 'number' }, 'dBm'), 46), '46 dBm');
+  assert.equal(formatValue(F({ type: 'number' }, '%'), 50), '50%');
+  assert.equal(formatValue(F(NUMS, 'deg'), [-45, 45]), '-45°, 45°');
+  assert.equal(formatValue(F(NUMS, 'dBm'), [43, 46]), '43, 46 dBm');
+  assert.equal(formatValue(F(RANGE, 'km'), { min: 0.5, max: 5 }), '0.5–5 km');
+  assert.equal(formatValue(F(RANGE, 'km'), { min: 3, max: null, minExclusive: true }), '> 3 km');
+  assert.equal(formatValue(F(RANGE), { min: null, max: 1, maxExclusive: true }), '< 1');
+  assert.equal(formatValue(F(REF), { publisher: '3GPP', document: 'TS 36.104', version: '11.2.0', section: '6.6.2' }), '3GPP TS 36.104 v11.2.0 § 6.6.2');
+  assert.equal(formatValue(F({ type: 'object', properties: { ka: { type: 'number' }, p: { type: 'number', unit: 'dBm' } } }), { ka: 0.7, p: 3 }), 'ka = 0.7, p = 3 dBm');
+  assert.equal(formatValue(F({ type: 'boolean' }), false), 'no');
+  assert.equal(formatValue(F({ oneOf: [{ type: 'object' }] }), { a: 1 }), '{"a":1}');
+
+  assert.equal(describeType(F({ type: 'number', minimum: 0 }, 'm')), 'number ≥ 0 [m]');
+  assert.equal(describeType(F({ ...IRANGE, properties: { min: { minimum: 0 } } }, 'km')), 'range⟨integer⟩ [km]');
+  assert.equal(describeType(F({ enum: ['linear', 'circular'] })), 'enum: linear | circular');
+  assert.equal(describeType(F({ type: 'array', items: { type: 'number', minimum: -90, maximum: 90 } }, 'deg')), 'list of number ≥ -90, ≤ 90 [deg]');
+  assert.equal(describeType(F(REF)), 'reference');
 });
 
-test('export: typed JSON values and flattened CSV', () => {
+test('export: typed JSON values, flattened CSV and a JSON Schema that validates the JSON', () => {
   const { review: rv } = review(
     [
       { id: 'h', name: 'Height', value: 30, unit: 'm', sources: [V('p1:4-5', '30 m')] },
       { id: 'rng', value: { min: 5, max: 30 }, sources: [V(['p1:4', 'p1:13'], '30 5')] },
       { id: 'bad', value: 47, sources: [V('p1:8', '46')] },
       { id: 'na', status: 'not_applicable', note: 'n/a here' },
+      { id: 'obj', value: { p: 46 }, sources: [V('p1:8', '46')] },
+      { id: 'loc', value: 46, sources: [V('p1:8', '46')] },
     ],
-    { rng: { type: 'range', unit: 'dB' } },
+    {
+      rng: { ...RANGE, properties: { min: { minimum: 0 } } },
+      obj: { type: 'object', required: ['p'], properties: { p: { type: 'number', unit: 'dBm' } } },
+      loc: { $defs: { dbm: { type: 'number' } }, $ref: '#/$defs/dbm' },
+    },
+    { rng: 'dB' },
   );
   const data = exportData(rv);
-  assert.deepEqual(data.records[0].values, { h: 30, rng: { min: 5, max: 30 }, bad: null, na: null });
-  assert.deepEqual(data.records[0].status, { h: 'verified', rng: 'verified', bad: 'flagged', na: 'not_applicable' });
+  assert.deepEqual(data.records[0].values, { h: 30, rng: { min: 5, max: 30 }, bad: null, na: null, obj: { p: 46 }, loc: 46 });
+  assert.deepEqual(data.records[0].status, { h: 'verified', rng: 'verified', bad: 'flagged', na: 'not_applicable', obj: 'verified', loc: 'verified' });
   const [head, row] = exportCsv(rv).trim().split('\n');
-  assert.equal(head, 'record,group,label,h [m],rng.min [dB],rng.max [dB],rng.minExclusive,rng.maxExclusive,bad,na');
-  assert.equal(row, 'r,,R,30,5,30,false,false,,');
+  assert.equal(head, 'record,group,label,h [m],rng.min [dB],rng.max [dB],rng.minExclusive,rng.maxExclusive,bad,na,obj.p [dBm],loc');
+  assert.equal(row, 'r,,R,30,5,30,false,false,,,46,46');
+
+  const schema = exportSchema(rv);
+  const ajv = createAjv();
+  const validate = ajv.compile(schema);
+  assert.ok(validate(JSON.parse(JSON.stringify(data))), JSON.stringify(validate.errors));
+  assert.deepEqual(schema.$defs.range.anyOf.length, 2); // ai-extractor:range inlined
+  assert.equal(schema.properties.records.items.properties.values.properties.rng.anyOf[0].$ref, '#/$defs/range');
+  assert.equal(schema.$defs.field_loc.$ref, '#/$defs/field_loc/$defs/dbm'); // local refs re-rooted
+  data.records[0].values.rng = { min: -1, max: 3 };
+  assert.equal(validate(data), false);
+  data.records[0].values.rng = { min: 5, max: 30 };
+  data.records[0].values.h = '30 m';
+  assert.equal(validate(data), false);
 });

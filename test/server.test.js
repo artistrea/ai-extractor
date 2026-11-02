@@ -19,7 +19,7 @@ before(async () => {
   await prepare({ source: pdf, slug: 'pending', root });
   await fs.writeFile(
     path.join(root, 'demo', 'extraction.json'),
-    JSON.stringify({ title: 'Demo', prompt: 'p', fields: [{ id: 'a', name: 'h', type: 'number', unit: 'm' }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', name: 'h', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] }),
+    JSON.stringify({ title: 'Demo', prompt: 'p', fields: [{ id: 'a', name: 'h', unit: 'm', schema: { type: 'number', minimum: 0 } }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', name: 'h', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] }),
   );
   ({ server, url: base } = await startServer({ root, port: 0 }));
 });
@@ -64,6 +64,8 @@ test('exports typed data and serves the shared type helpers', async () => {
   const csv = await get('/api/reviews/demo/export.csv');
   assert.match(csv.headers.get('content-type'), /text\/csv/);
   assert.equal((await csv.text()).split('\n')[0], 'record,group,label,a [m]');
+  const schema = await (await get('/api/reviews/demo/export.schema.json')).json();
+  assert.deepEqual(schema.properties.records.items.properties.values.properties.a.anyOf, [{ type: 'number', minimum: 0 }, { type: 'null' }]);
   assert.equal((await get('/lib/types.js')).status, 200);
 });
 

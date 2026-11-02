@@ -24,12 +24,18 @@ PDF ──prepare──▶ words.json + text/page-NNN.txt      every word gets a
   validator compares it with the real words and checks that the value appears in them. A value that
   needed interpretation must carry a `note`, which is shown on hover, and is marked `derived` for
   human review.
-- **Values are typed data, not strings.** Each field is declared once with a type and a unit
-  (`number`, `integer`, `boolean`, `enum`, `range` of numbers or integers, `reference`, `object`,
-  any of them as a `multiple` list). Every record must use exactly that type, so the export can go
+- **Values are typed data, not strings.** Each field is declared once with a unit and a
+  [JSON Schema](https://json-schema.org/) (draft 2020-12, validated with Ajv) for its value. Shared
+  definitions `ai-extractor:range`, `ai-extractor:integer-range` and `ai-extractor:reference` live in
+  `schema/defs.schema.json`. Every record must match that schema, so the export can go
   straight into a simulation with no extra parsing pass. `"n.a."` cells become `null` with status
   `not_applicable`.
-- **Statuses:** `verified` · `derived` · `flagged` · `not_found` · `not_applicable`.
+- **Cross-field checks.** `extraction.json` can declare relations between values, e.g.
+  `eirp_10 == max_power_10 + antenna_gain - feeder_loss` (tolerance 0.5). A small hand-written evaluator
+  runs them per record (`src/expr.js`, no `eval`). A failing check flags every value it uses. This catches
+  values read from the wrong cell even when their type is fine. The viewer lists the checks per record
+  with the values filled in (`59 = 46 + 16 − 3 = 59`), and hovering one highlights the values involved.
+- **Statuses:** `verified` · `derived` · `flagged` · `not_found` · `not_applicable`; checks: `pass` · `fail` · `skipped`.
 
 ## Install
 
@@ -74,7 +80,7 @@ npx ai-extractor serve            # or: node /path/to/ai-extractor/bin/ai-extrac
 | `prepare <pdf-or-url> [--slug s] [--title t] [--force]` | Copy the PDF into `extractions/<slug>/` and index every word |
 | `find <slug> <text> [--page n]` | Print citable refs (`p12:56-57`) for text |
 | `validate <slug> [--json]` | Check `extraction.json`, write `review.json`; exit 1 on problems |
-| `export <slug> [--format json\|csv] [--out f]` | Typed values per record (flagged values → `null`) |
+| `export <slug> [--format json\|csv\|schema] [--out f]` | Typed values per record (flagged values → `null`), or the JSON Schema of that export |
 | `list` | Extractions and their summaries |
 | `serve [--port 4317] [--no-open]` | Read-only review viewer |
 
@@ -96,11 +102,13 @@ All commands accept `--dir <path>` (default `$AI_EXTRACTOR_DIR` or `./extraction
 
 ```bash
 npx ai-extractor export itu-r-m2292-imt-bs-non-aas > bs.json          # or --format csv
+npx ai-extractor export itu-r-m2292-imt-bs-non-aas --format schema > bs.schema.json
 ```
 
 ```jsonc
 {
-  "fields": [{ "id": "cell_radius_range", "type": "range", "of": "number", "unit": "km" }, …],
+  "fields": [{ "id": "cell_radius_range", "name": "Cell radius range", "unit": "km",
+               "schema": { "$ref": "ai-extractor:range", "properties": { "min": { "minimum": 0 } } } }, …],
   "records": [{
     "id": "1_2ghz-suburban", "group": "1–2 GHz (Table 3)", "label": "Macro suburban",
     "values": {
@@ -117,7 +125,13 @@ npx ai-extractor export itu-r-m2292-imt-bs-non-aas > bs.json          # or --for
 ```
 
 In the CSV, units go in the headers (`antenna_height [m]`), and ranges and objects are split into
-sub-columns (`cell_radius_range.min [km]`, `pattern_params.ka`). The viewer has JSON/CSV buttons too.
+sub-columns (`cell_radius_range.min [km]`, `pattern_params.ka`).
+
+`--format schema` describes the JSON export as a standalone JSON Schema: the shared definitions are inlined
+and each value is nullable. Use it to generate types, for example
+`uvx datamodel-code-generator --input bs.schema.json --input-file-type jsonschema` for pydantic models.
+`unit` is an annotation keyword, so a strict validator needs it registered (Ajv: `addKeyword("unit")`).
+The viewer has JSON/CSV/Schema buttons too.
 
 ### Files per extraction
 
@@ -143,5 +157,5 @@ npm test          # node:test; builds fixture PDFs with known word positions (in
 node main.js      # viewer for ./extractions
 ```
 
-Layout: `src/` (words, prepare, validate, types, export, find, server), `bin/` (CLI), `viewer/` (no build step;
+Layout: `src/` (words, prepare, validate, schema (Ajv), types (schema readers), expr + checks, export, find, server), `bin/` (CLI), `viewer/` (no build step;
 pdf.js is served from `node_modules`), `skills/ai-extractor/SKILL.md`, `schema/`, `test/`.

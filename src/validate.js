@@ -4,7 +4,7 @@
 // the boxes come from words.json. The validator then checks that
 //   - every cited word exists,
 //   - the AI's `quote` matches the cited words' actual text,
-//   - every value matches its declared field type (src/types.js),
+//   - every value matches its field's JSON Schema (src/schema.js, Ajv),
 //   - the value literally appears in the cited value text, or a `note` explains the derivation,
 //   - the PDF is the same file that was prepared (sha256).
 
@@ -13,7 +13,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { FILES, readJson, writeJson, exists, extractionDir, defaultRoot } from './store.js';
 import { normalizeText, compactText, valueAppearsIn } from './text.js';
-import { checkSpec, checkValue, literalParts } from './types.js';
+import { literalParts } from './types.js';
+import { compileField, checkFieldValue } from './schema.js';
+import { compileChecks, runChecks, describeCheck, CHECK_STATUSES } from './checks.js';
 
 export const REVIEW_VERSION = 2;
 export const ROLES = ['value', 'context'];
@@ -98,11 +100,11 @@ export function buildReview(wordsDoc, extraction) {
   }
   if (!Array.isArray(extraction.records)) errors.push('"records" must be an array');
 
-  // ---- field declarations: one type + unit per field, shared by every record
+  // ---- field declarations: one JSON Schema + unit per field, shared by every record
   const fields = [];
   const fieldMap = new Map();
   if (!Array.isArray(extraction.fields) || !extraction.fields.length) {
-    errors.push('"fields" must be a non-empty array declaring every attribute (id, name, type, unit)');
+    errors.push('"fields" must be a non-empty array declaring every attribute (id, name, unit, schema)');
   }
   (Array.isArray(extraction.fields) ? extraction.fields : []).forEach((f, fi) => {
     const where = `fields[${fi}]`;
@@ -112,15 +114,18 @@ export function buildReview(wordsDoc, extraction) {
     }
     if (fieldMap.has(f.id)) errors.push(`${where}: duplicate field id "${f.id}"`);
     if (!f.name) errors.push(`${where} (${f.id}): missing "name"`);
-    const specErrors = checkSpec(f, `${where} (${f.id})`);
-    errors.push(...specErrors);
+    const specErrors = compileField(f).errors;
+    errors.push(...specErrors.map((e) => `${where} (${f.id}): ${e}`));
     const field = { ...f, name: f.name ?? f.id, unit: f.unit ?? null, valid: specErrors.length === 0 };
     fieldMap.set(f.id, field);
     fields.push(field);
   });
 
-  const summary = { records: 0, attributes: 0 };
-  for (const s of STATUSES) summary[s] = 0;
+  // ---- cross-field checks: parsed and statically checked once, run per record
+  const checks = compileChecks(extraction.checks, fieldMap, errors, (list, where, issues) =>
+    resolveSources(wordsDoc, list, where, errors, issues),
+  );
+
   const recordIds = new Set();
   const records = (Array.isArray(extraction.records) ? extraction.records : []).map((rec, ri) => {
     const where = `records[${ri}]`;
@@ -147,8 +152,6 @@ export function buildReview(wordsDoc, extraction) {
       const field = fieldMap.get(aid);
       if (fieldMap.size && !field) errors.push(`${aw}: "${aid}" is not declared in "fields"`);
       const out = reviewAttribute(wordsDoc, attr, field, aw, errors);
-      summary.attributes++;
-      summary[out.status]++;
       return { id: aid, ...out };
     });
     for (const f of fields) {
@@ -156,15 +159,30 @@ export function buildReview(wordsDoc, extraction) {
         errors.push(`${where} ("${id}"): field "${f.id}" is missing; give it a value or status "not_found" / "not_applicable"`);
       }
     }
-    summary.records++;
+    const attrs = attributes.filter(Boolean);
     return {
       id,
       label: rec.label ?? id,
       group: rec.group ?? null,
       description: rec.description ?? null,
-      attributes: attributes.filter(Boolean),
+      attributes: attrs,
+      checks: runChecks(attrs, checks),
     };
   });
+
+  // Counted after the checks ran (a failing check flags the values it uses).
+  const summary = { records: 0, attributes: 0 };
+  for (const s of STATUSES) summary[s] = 0;
+  summary.checks = Object.fromEntries(CHECK_STATUSES.map((s) => [s, 0]));
+  for (const r of records) {
+    if (!r) continue;
+    summary.records++;
+    for (const a of r.attributes) {
+      summary.attributes++;
+      summary[a.status]++;
+    }
+    for (const c of r.checks) summary.checks[c.status]++;
+  }
 
   const review = {
     version: REVIEW_VERSION,
@@ -178,6 +196,7 @@ export function buildReview(wordsDoc, extraction) {
     validatedAt: new Date().toISOString(),
     summary,
     fields: fields.map(({ valid, ...f }) => f),
+    checks: checks.map(describeCheck),
     records: records.filter(Boolean),
   };
   return { review, errors };
@@ -189,20 +208,12 @@ function appearsLiterally(spec, value, text) {
   return parts.numbers.every((n) => valueAppearsIn(n, text)) && parts.strings.every((s) => valueAppearsIn(s, text));
 }
 
-function reviewAttribute(wordsDoc, attr, field, where, errors) {
-  const issues = [];
-  const declared = attr.status;
-  if (declared !== undefined && !DECLARABLE.includes(declared)) {
-    errors.push(`${where}: "status" may only be ${DECLARABLE.map((s) => `"${s}"`).join(' or ')} (other statuses are computed)`);
-  }
-  if (attr.sources !== undefined && !Array.isArray(attr.sources)) {
-    errors.push(`${where}: "sources" must be an array`);
-  }
-  if (attr.unit !== undefined && field && (attr.unit ?? null) !== field.unit) {
-    errors.push(`${where}: unit ${JSON.stringify(attr.unit)} differs from field "${field.id}" unit ${JSON.stringify(field.unit)}; convert the value (with a note) instead`);
-  }
-
-  const sources = (Array.isArray(attr.sources) ? attr.sources : []).map((src, si) => {
+/**
+ * Resolve citations (attribute or check sources): boxes from words.json, quote check.
+ * Problems with a citation go to `issues`; a bad role is a structural error.
+ */
+function resolveSources(wordsDoc, list, where, errors, issues) {
+  return (Array.isArray(list) ? list : []).map((src, si) => {
     const sw = `${where}.sources[${si}]`;
     const role = src?.role ?? 'value';
     if (!ROLES.includes(role)) errors.push(`${sw}: role must be one of ${ROLES.join(', ')}`);
@@ -227,6 +238,22 @@ function reviewAttribute(wordsDoc, attr, field, where, errors) {
     }
     return { ...base, status: 'ok', text, rects };
   });
+}
+
+function reviewAttribute(wordsDoc, attr, field, where, errors) {
+  const issues = [];
+  const declared = attr.status;
+  if (declared !== undefined && !DECLARABLE.includes(declared)) {
+    errors.push(`${where}: "status" may only be ${DECLARABLE.map((s) => `"${s}"`).join(' or ')} (other statuses are computed)`);
+  }
+  if (attr.sources !== undefined && !Array.isArray(attr.sources)) {
+    errors.push(`${where}: "sources" must be an array`);
+  }
+  if (attr.unit !== undefined && field && (attr.unit ?? null) !== field.unit) {
+    errors.push(`${where}: unit ${JSON.stringify(attr.unit)} differs from field "${field.id}" unit ${JSON.stringify(field.unit)}; convert the value (with a note) instead`);
+  }
+
+  const sources = resolveSources(wordsDoc, attr.sources, where, errors, issues);
 
   const value = attr.value === undefined ? null : attr.value;
   const note = typeof attr.note === 'string' && attr.note.trim() ? attr.note.trim() : null;
@@ -244,7 +271,7 @@ function reviewAttribute(wordsDoc, attr, field, where, errors) {
   } else {
     if (valueSources.length === 0) issues.push('No source with role "value"');
     if (value === null) issues.push('Value is null; use status "not_found" or "not_applicable"');
-    else if (field?.valid) issues.push(...checkValue(field, value));
+    else if (field?.valid) issues.push(...checkFieldValue(field, value));
     if (issues.length || sourceProblems) {
       status = 'flagged';
     } else {

@@ -26,6 +26,9 @@ export async function renderReview(app, { slug, recordId, attrId }, ui) {
     record: review.records.find((r) => r.id === recordId) ?? review.records[0] ?? null,
     selected: null, // attribute id
     hovered: [], // attribute ids under the pointer (several when attributes share a source)
+    hoveredCheck: null, // check id under the pointer (its sources are drawn as context markers)
+    checkDefs: new Map((review.checks ?? []).map((c) => [c.id, c])),
+    checkMarkers: new Map(), // check id -> marker elements of its sources
     spots: new Map(), // "role|page|x1,y1,x2,y2" -> attribute ids citing exactly that box
     filter: new Set(STATUSES),
     markers: new Map(), // attrId -> marker elements
@@ -40,10 +43,12 @@ export async function renderReview(app, { slug, recordId, attrId }, ui) {
     h('span.tool-sep'),
     h('a.tool', { href: `/api/reviews/${encodeURIComponent(slug)}/export.json`, title: 'Typed values per record (JSON)' }, 'JSON'),
     h('a.tool', { href: `/api/reviews/${encodeURIComponent(slug)}/export.csv`, title: 'One row per record (CSV)' }, 'CSV'),
+    h('a.tool', { href: `/api/reviews/${encodeURIComponent(slug)}/export.schema.json`, title: 'JSON Schema of the JSON export (generate pydantic/TypeScript types from it)' }, 'Schema'),
   );
 
   const arrows = new Arrows(state, pdfPane, dataPane);
   const tooltip = new Tooltip(document.getElementById('tooltip'));
+  tooltip.checkName = (id) => state.checkDefs.get(id)?.name;
   view.onLayout = () => arrows.schedule();
   pdfPane.addEventListener('scroll', () => arrows.schedule(), { passive: true });
   dataPane.addEventListener('scroll', () => arrows.schedule(), { passive: true });
@@ -201,6 +206,7 @@ function renderDataPane(ctx) {
           'span.attr-meta',
           {},
           a.note ? h('span.note-icon', { title: 'Has a note (hover to read)' }, 'ƒ') : null,
+          checkBadge(state, a),
           h('span.status-badge', { class: `status-badge status-${a.status}`, title: STATUS_HELP[a.status] }, STATUS_LABEL[a.status]),
           pages.length ? h('span.attr-pages', {}, `p.${pages.join(',')}`) : null,
         ),
@@ -211,6 +217,7 @@ function renderDataPane(ctx) {
     });
     if (!list.children.length) list.append(h('li.empty', {}, 'No attributes match the status filter.'));
     body.append(list);
+    if (r.checks?.length) body.append(renderChecks(ctx, r));
   }
 
   const legend = h(
@@ -222,6 +229,54 @@ function renderDataPane(ctx) {
   );
 
   clear(dataPane).append(header, records, body, legend);
+}
+
+// ---------------------------------------------------------------- checks
+
+const CHECK_ICON = { pass: '✓', fail: '✗', skipped: '–' };
+const CHECK_LABEL = { pass: 'consistent', fail: 'fails', skipped: 'skipped' };
+
+/** ✓ / ✗ next to an attribute that takes part in checks (corroboration, not proof). */
+function checkBadge(state, a) {
+  if (!a.checks?.length) return null;
+  const failed = a.checks.filter((c) => c.status === 'fail');
+  const names = (list) => list.map((c) => state.checkDefs.get(c.id)?.name ?? c.id).join(', ');
+  return failed.length
+    ? h('span.check-mark.check-fail', { title: `Fails: ${names(failed)}` }, `✗ ${failed.length}`)
+    : h('span.check-mark.check-pass', { title: `Consistent with: ${names(a.checks)}` }, `✓ ${a.checks.length}`);
+}
+
+function renderChecks(ctx, record) {
+  const { state } = ctx;
+  const count = (s) => record.checks.filter((c) => c.status === s).length;
+  state.checkRows = [];
+  const rows = record.checks.map((res) => {
+    const def = state.checkDefs.get(res.id) ?? { name: res.id, formula: '', fields: [] };
+    const row = h(
+      'li.check',
+      {
+        class: `check check-${res.status}`,
+        dataset: { check: res.id },
+        on: {
+          mouseenter: (e) => hover(ctx, def.fields ?? [], e, res.id),
+          mousemove: (e) => ctx.tooltip.move(e),
+          mouseleave: () => hover(ctx, []),
+        },
+      },
+      h('span.check-icon', {}, CHECK_ICON[res.status]),
+      h('span.check-name', {}, def.name),
+      h('span.check-detail', {}, res.status === 'skipped' ? `skipped: ${res.reason}` : res.detail),
+    );
+    state.checkRows.push(row);
+    return row;
+  });
+  return h(
+    'section.checks',
+    {},
+    h('h3', {}, 'Checks', h('span.check-counts', {}, `${count('pass')} ✓ · ${count('fail')} ✗ · ${count('skipped')} skipped`)),
+    h('p.checks-help', {}, 'Relations between values (formulas from the extraction). Hover to highlight the values involved.'),
+    h('ol.check-list', {}, rows),
+  );
 }
 
 function countStatus(record, status) {
@@ -288,17 +343,42 @@ function buildMarkers(ctx) {
     });
     state.markers.set(a.id, els);
   });
+  // Check sources (e.g. where the document states a formula): context boxes, shown while the check is hovered.
+  state.checkMarkers.clear();
+  for (const res of state.record.checks ?? []) {
+    const def = state.checkDefs.get(res.id);
+    const els = [];
+    for (const s of def?.sources ?? []) {
+      for (const rect of s.rects) {
+        const pct = view.rectToPercent(rect.page, rect.r);
+        const overlay = view.overlayFor(rect.page);
+        if (!pct || !overlay) continue;
+        const el = h('div.marker.role-context.check-src', {
+          class: `marker role-context check-src${s.status !== 'ok' ? ' broken' : ''}`,
+          style: { left: `${pct.left}%`, top: `${pct.top}%`, width: `${pct.width}%`, height: `${pct.height}%` },
+        });
+        overlay.append(el);
+        els.push(el);
+      }
+    }
+    state.checkMarkers.set(res.id, els);
+  }
   applyHighlight(ctx);
   ctx.arrows.schedule();
 }
 
 // ---------------------------------------------------------------- interaction
 
-function hover(ctx, attrIds, event) {
+function hover(ctx, attrIds, event, checkId = null) {
   const { state, tooltip } = ctx;
   state.hovered = [...new Set(attrIds)];
+  state.hoveredCheck = checkId;
   applyHighlight(ctx);
   ctx.arrows.schedule();
+  if (checkId) {
+    const res = state.record.checks.find((c) => c.id === checkId);
+    return tooltip.showCheck(state.checkDefs.get(checkId), res, event);
+  }
   if (!state.hovered.length) return tooltip.hide();
   const attrs = state.hovered.map((id) => state.record.attributes.find((a) => a.id === id)).filter(Boolean);
   tooltip.show(attrs, event);
@@ -355,6 +435,8 @@ function applyHighlight(ctx) {
       el.classList.toggle('dim', focus.size > 0 && !focus.has(id));
     }
   }
+  for (const [id, els] of state.checkMarkers) for (const el of els) el.classList.toggle('show', id === state.hoveredCheck);
+  for (const row of state.checkRows ?? []) row.classList.toggle('hovered', row.dataset.check === state.hoveredCheck);
 }
 
 function onKeyDown(ctx, e) {
@@ -506,8 +588,44 @@ class Tooltip {
         : null,
       attr.note ? h('div.tt-note', {}, h('span.tt-note-label', {}, 'Note / logic'), attr.note) : null,
       attr.issues?.length ? h('ul.tt-issues', {}, attr.issues.map((i) => h('li', {}, i))) : null,
+      attr.checks?.length
+        ? h(
+            'ul.tt-checks',
+            {},
+            attr.checks.map((c) =>
+              h('li', { class: `check-${c.status}` }, h('span.check-icon', {}, CHECK_ICON[c.status]), this.checkName?.(c.id) ?? c.id),
+            ),
+          )
+        : null,
       sources.length ? h('ul.tt-sources', {}, sources) : null,
     ];
+  }
+
+  showCheck(def, res, event) {
+    if (!def || !res) return this.hide();
+    const sources = (def.sources ?? []).map((s) =>
+      h(
+        'li',
+        { class: `tt-source role-context${s.status !== 'ok' ? ' broken' : ''}` },
+        h('span.tt-role', {}, s.label || 'source'),
+        s.rects[0] ? h('span.tt-page', {}, `p.${s.rects[0].page}`) : null,
+        h('span.tt-quote', {}, `“${s.text ?? s.quote ?? ''}”`),
+      ),
+    );
+    this.el.replaceChildren(
+      ...[
+        h('div.tt-head', {}, h('strong', {}, def.name), h('span.check-badge', { class: `check-badge check-${res.status}` }, CHECK_LABEL[res.status])),
+        h('div.tt-formula', {}, def.formula),
+        def.when ? h('div.tt-type', {}, h('span.tt-type-label', {}, 'when'), def.when) : null,
+        res.detail ? h('div.tt-value', {}, res.detail) : null,
+        res.reason ? h('div.tt-type', {}, h('span.tt-type-label', {}, 'skipped'), res.reason) : null,
+        def.tolerance > 1e-6 ? h('div.tt-type', {}, h('span.tt-type-label', {}, 'tolerance'), `± ${def.tolerance}`) : null,
+        def.note ? h('div.tt-note', {}, h('span.tt-note-label', {}, 'Note / logic'), def.note) : null,
+        sources.length ? h('ul.tt-sources', {}, sources) : null,
+      ].filter(Boolean),
+    );
+    this.el.hidden = false;
+    if (event) this.move(event);
   }
 
   move(e) {

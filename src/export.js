@@ -1,10 +1,14 @@
 // Export a validated extraction as typed data for downstream tools (simulations, spreadsheets).
 //
-// JSON: { document, fields: [specs], records: [{ id, group, label, values: { field: typedValue|null },
+// JSON: { document, fields: [{ id, name, unit, schema }], records: [{ id, group, label, values: { field: typedValue|null },
 //          status: { field: status } }] }  — values are exactly the typed values from extraction.json.
 // CSV:  one row per record; ranges/objects split into sub-columns; units in the header ("antenna_height [m]").
+// Schema: a standalone JSON Schema (2020-12) for the JSON export, so consumers can generate types
+//         (datamodel-code-generator → pydantic, json-schema-to-typescript, …) or validate it.
 
-import { columnsFor } from './types.js';
+import { columnsFor, DEF_PREFIX } from './types.js';
+import { loadDefs } from './schema.js';
+import { STATUSES } from './validate.js';
 
 export function exportData(review) {
   return {
@@ -49,4 +53,102 @@ export function exportCsv(review) {
   const lines = [cols.map((c) => csvCell(c.header)).join(',')];
   for (const r of data.records) lines.push(cols.map((c) => csvCell(c.get(r))).join(','));
   return lines.join('\n') + '\n';
+}
+
+const clone = (v) => JSON.parse(JSON.stringify(v));
+
+function hasLocalRef(node) {
+  if (Array.isArray(node)) return node.some(hasLocalRef);
+  if (node === null || typeof node !== 'object') return false;
+  return Object.entries(node).some(([k, v]) => (k === '$ref' && typeof v === 'string' && v.startsWith('#')) || hasLocalRef(v));
+}
+
+/**
+ * Copy a field schema into the export schema: ai-extractor:* refs point at the inlined defs,
+ * local refs ("#/…") are re-rooted at `base` (where the field schema is moved to).
+ */
+function relocate(node, base, used) {
+  if (Array.isArray(node)) return node.map((x) => relocate(x, base, used));
+  if (node === null || typeof node !== 'object') return node;
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (k === '$schema' || k === '$id') continue; // only valid at a resource root
+    if (k === '$ref' && typeof v === 'string') {
+      if (v.startsWith(DEF_PREFIX)) {
+        const name = v.slice(DEF_PREFIX.length);
+        used.add(name);
+        out[k] = `#/$defs/${name}`;
+      } else out[k] = v.startsWith('#') ? `${base}${v.slice(1)}` : v;
+    } else out[k] = relocate(v, base, used);
+  }
+  return out;
+}
+
+/** JSON Schema describing exportData(review) for this extraction (defs inlined, works offline). */
+export function exportSchema(review) {
+  const defs = loadDefs().$defs;
+  const used = new Set();
+  const $defs = {};
+  const valueProps = {};
+  for (const f of review.fields) {
+    let schema;
+    if (hasLocalRef(f.schema)) {
+      const key = `field_${f.id}`;
+      $defs[key] = relocate(f.schema, `#/$defs/${key}`, used);
+      schema = { $ref: `#/$defs/${key}` };
+    } else schema = relocate(f.schema, '#', used);
+    const desc = [f.description, f.unit ? `Unit: ${f.unit}.` : null, 'null when not found, not applicable or flagged in review.'].filter(Boolean).join(' ');
+    valueProps[f.id] = { title: f.name, description: desc, ...(f.unit ? { unit: f.unit } : {}), anyOf: [schema, { type: 'null' }] };
+  }
+  for (const name of used) {
+    if (!defs[name]) continue; // unknown def: the field failed validation already
+    const { $id, ...def } = defs[name];
+    $defs[name] = def;
+  }
+  const ids = review.fields.map((f) => f.id);
+  const nullableString = { type: ['string', 'null'] };
+  return {
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    title: review.title ?? 'Extraction',
+    description: `Typed export of an ai-extractor review (${review.document.title ?? review.document.file ?? 'document'}). "unit" is an annotation keyword: register it in strict validators (Ajv: addKeyword("unit")).`,
+    type: 'object',
+    required: ['records'],
+    properties: {
+      title: nullableString,
+      document: {
+        type: 'object',
+        properties: { title: nullableString, file: nullableString, origin: nullableString, sha256: { type: 'string' } },
+      },
+      validatedAt: { type: 'string' },
+      summary: { type: 'object' },
+      fields: {
+        type: 'array',
+        description: 'Field declarations from extraction.json ({ id, name, unit, schema }).',
+        items: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } },
+      },
+      records: {
+        type: 'array',
+        items: {
+          title: 'Record',
+          type: 'object',
+          required: ['id', 'label', 'values', 'status'],
+          additionalProperties: false,
+          properties: {
+            id: { type: 'string' },
+            group: nullableString,
+            label: { type: 'string' },
+            values: { title: 'Values', type: 'object', required: ids, additionalProperties: false, properties: valueProps },
+            status: {
+              title: 'Status',
+              type: 'object',
+              required: ids,
+              additionalProperties: false,
+              properties: Object.fromEntries(ids.map((id) => [id, { $ref: '#/$defs/status' }])),
+            },
+          },
+        },
+      },
+    },
+    $defs: { ...$defs, status: { title: 'AttributeStatus', enum: [...STATUSES, 'missing'] } },
+  };
 }

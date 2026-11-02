@@ -68,27 +68,41 @@ line and x position. Read the surrounding page file before relying on a hit.
 - A **record** is one thing being described, e.g. one frequency band × deployment scenario.
   Choose records to follow how the document itself categorises the data. Use `group` for the
   outer category (e.g. "1–2 GHz (Table 3)") and `label` for the inner one.
-- Declare every attribute once in **`fields`** with a **type** and a **unit**. The output is
+- Declare every attribute once in **`fields`** with a **JSON Schema** (draft 2020-12) for its value
+  and a **unit**. The output is
   meant to be loaded straight into simulations and spreadsheets, so values must be data, not
   prose. Every record gives every field (a value, or a `not_found` / `not_applicable` status).
 - Cover what the user asked for, plus closely related values the document gives. When a
   requested value is not in the document, use `"status": "not_found"` and a `note`
   saying what you looked for and what exists instead. Never invent a value.
 
-Choosing types (`<skill-base-dir>/../../src/types.js` is the reference):
+A field is `{ "id", "name", "description"?, "unit"?, "schema" }`. `schema` is any JSON Schema for the
+**non-null** value (null is only for `not_found` / `not_applicable`, the validator handles that).
+It is validated with Ajv in strict mode, so a misspelt keyword (`minimun`) is an error. Three shared
+definitions ship with this package (`<skill-base-dir>/../../schema/defs.schema.json`):
+`ai-extractor:range`, `ai-extractor:integer-range`, `ai-extractor:reference`.
 
-| Document says | Field | Value |
+| Document says | Field (`unit` + `schema`) | Value |
 |---|---|---|
-| `30 m` | `{"type": "number", "unit": "m"}` | `30` |
-| `3 sectors` / `Single sector` | `{"type": "integer", "min": 1}` | `3` / `1` (note: "Single → 1") |
-| `0.5-3 km`, `> 3 km`, `<1 per site` | `{"type": "range", "of": "number", "unit": "km"}` | `{"min": 0.5, "max": 3}`, `{"min": 3, "max": null, "minExclusive": true}` |
-| `1-3 cells` | `{"type": "range", "of": "integer", …}` | `{"min": 1, "max": 3}` |
-| one of a known set (`Linear`, `OFDM`, `macro`) | `{"type": "enum", "values": ["linear", "circular"]}` | `"linear"` |
-| several of a set / list of numbers (`±45°`) | add `"multiple": true` | `[-45, 45]` |
-| a parameter group (`ka = 0.7, kp = 0.7 …`) | `{"type": "object", "properties": {"ka": {"type": "number"}, …}}` | `{"ka": 0.7, …}` |
-| `See 3GPP TS 36.104 v.11.2.0, § 6.6.2` | `{"type": "reference"}` | `{"publisher": "3GPP", "document": "TS 36.104", "version": "11.2.0", "section": "6.6.2"}` |
-| yes/no facts | `{"type": "boolean"}` | `true` (always needs a note) |
-| `n.a.` | (field's normal type) | `null` + `"status": "not_applicable"`, citing the n.a. cell |
+| `30 m` | `"unit": "m", "schema": {"type": "number", "minimum": 0}` | `30` |
+| `3 sectors` / `Single sector` | `"schema": {"type": "integer", "minimum": 1}` | `3` / `1` (note: "Single → 1") |
+| `0.5-3 km`, `> 3 km`, `<1 per site` | `"unit": "km", "schema": {"$ref": "ai-extractor:range"}` | `{"min": 0.5, "max": 3}`, `{"min": 3, "max": null, "minExclusive": true}` |
+| `1-3 cells` | `"schema": {"$ref": "ai-extractor:integer-range"}` | `{"min": 1, "max": 3}` |
+| one of a known set (`Linear`, `OFDM`, `macro`) | `"schema": {"enum": ["linear", "circular"]}` | `"linear"` |
+| a list of numbers (`±45°`) | `"unit": "deg", "schema": {"type": "array", "minItems": 1, "items": {"type": "number"}}` | `[-45, 45]` |
+| several of a set | `"schema": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": […]}}` | `["fdd", "tdd"]` |
+| a parameter group (`ka = 0.7, kp = 0.7 …`) | `"schema": {"type": "object", "required": ["ka", …], "additionalProperties": false, "properties": {"ka": {"type": "number"}, …}}` | `{"ka": 0.7, …}` |
+| `See 3GPP TS 36.104 v.11.2.0, § 6.6.2` | `"schema": {"$ref": "ai-extractor:reference"}` | `{"publisher": "3GPP", "document": "TS 36.104", "version": "11.2.0", "section": "6.6.2"}` |
+| yes/no facts | `"schema": {"type": "boolean"}` | `true` (always needs a note) |
+| `n.a.` | (field's normal schema) | `null` + `"status": "not_applicable"`, citing the n.a. cell |
+
+Narrow the shared definitions with sibling keywords, e.g. a non-negative range:
+`{"$ref": "ai-extractor:range", "properties": {"min": {"minimum": 0}, "max": {"minimum": 0}}}`.
+`min <= max` is always checked for ranges (JSON Schema cannot compare two properties).
+Units on object members go inside the schema: `{"type": "number", "unit": "dBm"}` (`unit` is a
+registered annotation keyword). Prefer the shapes above: values the validator cannot read (e.g.
+`oneOf`) are still checked by the schema, but are matched against the cited text more loosely and
+render as raw JSON in the viewer.
 
 Rules:
 - **Never put a unit or qualifier inside a value** (`"46 dBm"`, `"3 sectors"`, `"n.a."` are wrong).
@@ -98,8 +112,8 @@ Rules:
   different places, convert to the field's unit and add a note.
 - When a cell holds values that vary along some dimension (per channel bandwidth, per sub-band), split
   them into separate fields (`max_power_5`, `max_power_10`, `max_power_20`), not lists.
-- Use `string` only for genuinely free text. If you can name the possible values, use `enum`.
-- Add `min`/`max` when the domain is known (percentages 0..100, counts ≥ 1) so impossible values are caught.
+- Use `{"type": "string"}` only for genuinely free text. If you can name the possible values, use `enum`.
+- Add `minimum`/`maximum` when the domain is known (percentages 0..100, counts ≥ 1) so impossible values are caught.
 
 ## 4. Write `extractions/<slug>/extraction.json`
 
@@ -113,8 +127,8 @@ Format (full schema: `<skill-base-dir>/../../schema/extraction.schema.json`):
   "createdBy": "<your model id>",
   "notes": "<scope decisions, how records were chosen, caveats>",
   "fields": [
-    { "id": "antenna_height", "name": "BS antenna height", "type": "number", "unit": "m", "min": 0 },
-    { "id": "downtilt", "name": "Downtilt", "type": "number", "unit": "deg" }
+    { "id": "antenna_height", "name": "BS antenna height", "unit": "m", "schema": { "type": "number", "minimum": 0 } },
+    { "id": "downtilt", "name": "Downtilt", "unit": "deg", "schema": { "type": "number" } }
   ],
   "records": [
     {
@@ -152,7 +166,7 @@ Citation rules:
    It is checked. It catches wrong IDs.
 3. Use an array of refs for words that are not contiguous, e.g. a header split over lines:
    `["p12:13", "p12:19"]`.
-4. **`value`**: typed per its field (see step 3). The validator checks the type, and checks that
+4. **`value`**: typed per its field (see step 3). The validator checks it against the field's schema, and checks that
    every number/string inside the value appears in the value-source text (range bounds, object
    members and reference parts each count).
 5. **`note`**: explain any logic, formula, mapping, unit conversion, or choice between alternatives.
@@ -169,26 +183,64 @@ For large extractions, it is fine to write a small throwaway script that assembl
 `extraction.json` from word IDs you have read. Every ID must still come from your own reading
 of the page files, and every `quote` must be the text you read there.
 
-## 5. Validate and fix
+## 5. Add cross-field checks
+
+Type checks can't catch a value read from the wrong cell when it still has the right type. Relations
+between values often can. Add a top-level `"checks"` array to `extraction.json`:
+
+```json
+"checks": [
+  { "id": "eirp_budget_10", "name": "EIRP budget (10 MHz)",
+    "expr": "eirp_10 == max_power_10 + antenna_gain - feeder_loss", "when": "not na(feeder_loss)", "tolerance": 0.5,
+    "note": "EIRP = conducted power + antenna gain − feeder loss (link budget).",
+    "sources": [{ "role": "context", "words": "p3:177-181", "quote": "EIRP Equivalent isotropically radiated power" }] },
+  { "id": "avg_eirp_10", "expr": "avg_eirp_10 == eirp_10 + db(activity_factor / 100)", "tolerance": 0.5 }
+]
+```
+
+- Keys: `id` (unique) and `expr` are required. Optional: `name`, `when` (a guard: the check is
+  skipped while it is false), `tolerance` (for `==` / `!=`, default 1e-9), `note`, `sources` (cited
+  like attribute sources and checked the same way).
+- Each check runs once per record. Identifiers are field ids, with a dot path into ranges (`.min`, `.max`)
+  and object properties (`pattern_params.ka`). They must be numeric. Lists can't be used.
+- Operators: `+ - * / ^`, `== != < <= > >=`, `and or not`, and parentheses. Functions: `db(x)` = 10·log10(x),
+  `lin(x)` = 10^(x/10), `log10 ln sqrt abs min max round`, and `na(field)` / `missing(field)` for status tests.
+- If a value in a check is null, n/a or flagged, the check is `skipped`. If a check fails, every value
+  it uses becomes `flagged`, and `validate` fails.
+- Prefer relations the document states, and cite where it states them. Use `when` for special cases
+  (e.g. small cells without feeder loss). Checks that only record your own assumptions are fine too.
+  Say so in the `note`.
+
+## 6. Validate and fix
 
 ```bash
 $AIX validate <slug>
 ```
 
 Statuses: `verified` (literal match), `derived` (citations OK, logic needs human review),
-`flagged` (broken citation, quote mismatch, wrong type, or value not in the cited text without a note),
-`not_found`, `not_applicable`. Structural errors include undeclared fields, a record missing a field,
-and malformed field specs or units. **Fix every `flagged` item and every structural error**, then re-run until it
-reports "Validation passed". Do not "fix" a mismatch by editing the quote to whatever the
-tool says without re-reading the page: a mismatch usually means you cited the wrong cell.
+`flagged` (broken citation, quote mismatch, value fails its schema, value not in the cited text without a note,
+or a failing check), `not_found`, `not_applicable`. Structural errors include undeclared fields, a record
+missing a field, invalid field schemas or units, and invalid checks. **Fix every `flagged` item and every
+structural error**, then re-run until it reports "Validation passed". Do not "fix" a mismatch by editing the
+quote to whatever the tool says without re-reading the page: a mismatch usually means you cited the wrong cell.
 
-## 6. Hand over
+**Never make an error go away by removing or weakening a sanity check, unless a human explicitly tells
+you to.** That includes deleting or loosening a check, raising a `tolerance`, adding a `when` to dodge a
+record, widening a schema (`minimum`/`maximum`, `enum` values, a looser `type`), and marking a value
+`not_found` / `not_applicable` or `derived` to skip it. A failing check means a wrong value, a wrong
+citation or a wrong formula. Find out which by re-reading the page. If the check itself turns out to be
+wrong (the document really does contradict it), leave it in place, report the conflict to the user with the
+evidence, and let them decide.
+
+## 7. Hand over
 
 Tell the user:
 - the slug and the summary line (records, attributes, verified/derived/not found),
 - the main judgement calls (what is `derived` and why, notable `not_found` items),
-- how to use the data: `ai-extractor export <slug> [--format csv]` (typed JSON by default; also
-  the JSON/CSV buttons in the viewer),
+- the checks summary (pass / fail / skipped) and any conflict between a check and the document,
+- how to use the data: `ai-extractor export <slug> [--format csv|schema]` (typed JSON by default;
+  `schema` gives a JSON Schema of that JSON, for generating pydantic/TypeScript types; also the
+  JSON/CSV/Schema buttons in the viewer),
 - how to review it: `node <skill-base-dir>/../../bin/ai-extractor.js serve` from the project
   directory (or `npx ai-extractor serve`). It opens http://127.0.0.1:4317/. Do not start a
   long-running server yourself unless the user asks.

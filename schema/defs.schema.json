@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ai-extractor:defs",
+  "title": "ai-extractor shared value definitions",
+  "description": "Reusable JSON Schemas for field values. Reference them from a field's \"schema\" as {\"$ref\": \"ai-extractor:range\"}, {\"$ref\": \"ai-extractor:integer-range\"} or {\"$ref\": \"ai-extractor:reference\"}. Siblings next to $ref narrow them, e.g. {\"$ref\": \"ai-extractor:range\", \"properties\": {\"min\": {\"minimum\": 0}}}. min <= max is checked by the validator (JSON Schema cannot compare two properties).",
+  "$defs": {
+    "range": {
+      "$id": "ai-extractor:range",
+      "title": "Range",
+      "description": "Interval with number bounds; at least one of min/max must be a number. {\"min\": 3, \"max\": null, \"minExclusive\": true} means > 3.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min": { "type": ["number", "null"] },
+        "max": { "type": ["number", "null"] },
+        "minExclusive": { "type": "boolean", "description": "true for '> min'" },
+        "maxExclusive": { "type": "boolean", "description": "true for '< max'" }
+      },
+      "anyOf": [
+        { "required": ["min"], "properties": { "min": { "type": "number" } } },
+        { "required": ["max"], "properties": { "max": { "type": "number" } } }
+      ]
+    },
+    "integer-range": {
+      "$id": "ai-extractor:integer-range",
+      "title": "IntegerRange",
+      "description": "Interval with integer bounds; at least one of min/max must be an integer.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min": { "type": ["integer", "null"] },
+        "max": { "type": ["integer", "null"] },
+        "minExclusive": { "type": "boolean", "description": "true for '> min'" },
+        "maxExclusive": { "type": "boolean", "description": "true for '< max'" }
+      },
+      "anyOf": [
+        { "required": ["min"], "properties": { "min": { "type": "integer" } } },
+        { "required": ["max"], "properties": { "max": { "type": "integer" } } }
+      ]
+    },
+    "reference": {
+      "$id": "ai-extractor:reference",
+      "title": "Reference",
+      "description": "Pointer to another document (e.g. a 3GPP specification section) when the source gives no number.",
+      "type": "object",
+      "required": ["document"],
+      "additionalProperties": false,
+      "properties": {
+        "publisher": { "type": "string", "minLength": 1, "description": "e.g. 3GPP, ITU-R, ETSI" },
+        "document": { "type": "string", "minLength": 1, "description": "e.g. TS 36.104, F.1336" },
+        "version": { "type": "string", "minLength": 1, "description": "e.g. 11.2.0" },
+        "section": { "type": "string", "minLength": 1, "description": "e.g. 6.6.2, 'recommends 3.1'" },
+        "title": { "type": "string", "minLength": 1 },
+        "url": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

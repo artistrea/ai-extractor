@@ -1,7 +1,15 @@
 # Plan: JSON Schema field types + declarative cross-field checks
 
-Status: **approved by the user, not started** (agreed 2026-11-02; to be executed in a new session).
-When done, mark this file as done and update `CLAUDE.md` "Implementation notes".
+Status: **done (2026-11-02)**: Parts A, B and C. Not done (optional): the pydantic export of checks, a shared
+check library, cross-record checks. M.2292 result: 132 pass, 0 fail, 60 skipped (skipped = the `when` branch
+that doesn't apply, plus 5/20 MHz values the report doesn't give below 1 GHz).
+
+Part A as implemented (deviations from the text below): Ajv runs with `strictTypes: false` (strictTypes rejects
+normal schemas such as `$ref` + sibling `properties` and anyOf branches without `type`); the shared defs use
+`$id`s `ai-extractor:range|integer-range|reference` inside `schema/defs.schema.json`; field declarations reject
+unknown keys (catches the old `type`/`min`/`multiple` format); the export schema keeps `unit` as annotation and
+hoists field schemas with local `#/` refs into `$defs/field_<id>`. `datamodel-code-generator` was not tried
+(uvx download was blocked in that session).
 
 ## Why
 

@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util';
 import { prepare } from '../src/prepare.js';
 import { validateExtraction } from '../src/validate.js';
 import { findText } from '../src/find.js';
-import { exportData, exportCsv } from '../src/export.js';
+import { exportData, exportCsv, exportSchema } from '../src/export.js';
 import fs from 'node:fs/promises';
 import { startServer } from '../src/server.js';
 import { FILES, defaultRoot, listSlugs, extractionDir, readJson, exists } from '../src/store.js';
@@ -20,8 +20,9 @@ Usage:
   ai-extractor validate <slug> [--json]
       Check extraction.json citations against the PDF and write review.json.
       Exits 1 if anything is flagged or the file is malformed.
-  ai-extractor export <slug> [--format json|csv] [--out <file>]
-      Typed values per record (fields declare type + unit). Flagged values are exported as null.
+  ai-extractor export <slug> [--format json|csv|schema] [--out <file>]
+      Typed values per record (fields declare a JSON Schema + unit). Flagged values are exported as null.
+      --format schema: JSON Schema of the JSON export (for datamodel-code-generator, json-schema-to-typescript…).
   ai-extractor list
       List extractions and their verification summary.
   ai-extractor serve [--port <n>] [--host <h>] [--no-open]
@@ -107,13 +108,16 @@ async function main() {
     case 'export': {
       const slug = args[0];
       if (!slug) throw usage('export needs <slug>');
-      if (!['json', 'csv'].includes(opts.format)) throw usage('--format must be json or csv');
+      if (!['json', 'csv', 'schema'].includes(opts.format)) throw usage('--format must be json, csv or schema');
       const { review, errors } = await validateExtraction({ slug, root, write: false });
       if (!review) throw new Error(errors.join('\n'));
       if (errors.length || review.summary.flagged) {
         console.error(`warning: ${slug} has ${errors.length} errors and ${review.summary.flagged} flagged values (exported as null); run "validate"`);
       }
-      const text = opts.format === 'csv' ? exportCsv(review) : JSON.stringify(exportData(review), null, 2) + '\n';
+      const text =
+        opts.format === 'csv'
+          ? exportCsv(review)
+          : JSON.stringify(opts.format === 'schema' ? exportSchema(review) : exportData(review), null, 2) + '\n';
       if (opts.out) {
         await fs.writeFile(opts.out, text);
         console.error(`Wrote ${opts.out}`);
@@ -155,7 +159,9 @@ async function main() {
 }
 
 function summaryLine(s) {
-  return `${s.records} records, ${s.attributes} attributes: ${s.verified} verified, ${s.derived} derived, ${s.flagged} flagged, ${s.not_found} not found, ${s.not_applicable ?? 0} n/a`;
+  return `${s.records} records, ${s.attributes} attributes: ${s.verified} verified, ${s.derived} derived, ${s.flagged} flagged, ${s.not_found} not found, ${s.not_applicable ?? 0} n/a${
+    s.checks && s.checks.pass + s.checks.fail + s.checks.skipped ? `; checks: ${s.checks.pass} pass, ${s.checks.fail} fail, ${s.checks.skipped} skipped` : ''
+  }`;
 }
 
 function flaggedList(review) {
@@ -175,6 +181,10 @@ function printValidation(slug, review, errors) {
   for (const f of flaggedList(review)) {
     console.log(`FLAG   ${f.record} / ${f.attribute} (${f.name})`);
     for (const i of f.issues) console.log(`         - ${i}`);
+  }
+  const checkNames = new Map((review.checks ?? []).map((c) => [c.id, c.name]));
+  for (const r of review.records) {
+    for (const c of r.checks ?? []) if (c.status === 'fail') console.log(`CHECK  ${r.id} / ${checkNames.get(c.id) ?? c.id}: ${c.detail}`);
   }
   console.log(`${slug}: ${summaryLine(review.summary)}`);
   console.log(errors.length || review.summary.flagged ? 'Validation FAILED.' : 'Validation passed. Wrote review.json.');

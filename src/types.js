@@ -1,29 +1,29 @@
-// Typed values for extraction fields.
+// Typed values for extraction fields, described with JSON Schema (draft 2020-12).
 //
-// Every extraction declares its fields once (id, name, type, unit). Every record then gives a
-// value of exactly that type, so the output can be loaded straight into a simulation or a
-// spreadsheet without another (AI or regex) pass over strings.
+// Every extraction declares its fields once: { id, name, unit?, schema }. `schema` is a JSON Schema
+// for the field's non-null value; every record then gives a value matching it, so the output can be
+// loaded straight into a simulation or a spreadsheet without another (AI or regex) pass over strings.
 //
-// This module has no Node imports: the viewer loads it too (served at /lib/types.js).
+// Validation itself (Ajv) lives in src/schema.js (Node only). This module has no imports: the viewer
+// loads it too (served at /lib/types.js). It only *reads* schemas to know how to render a value,
+// which parts of it must appear in the cited text, and how to split it into CSV columns.
 //
-// Type specs (recursive where noted):
-//   { type: "number",  unit?, min?, max? }                 46
-//   { type: "integer", unit?, min?, max? }                 3
-//   { type: "boolean" }                                    true
-//   { type: "string" }                                     "OFDM"            (free text: last resort)
-//   { type: "enum", values: ["linear", "circular"] }       "linear"
-//   { type: "range", of: "number"|"integer", unit?, min?, max? }
-//                                                          { "min": 0.5, "max": 5 }
-//                                                          { "min": 3, "max": null, "minExclusive": true }   (> 3)
-//   { type: "reference" }                                  { "publisher": "3GPP", "document": "TS 36.104",
-//                                                            "version": "11.2.0", "section": "6.6.2" }
-//   { type: "object", properties: { ka: <spec>, … } }      { "ka": 0.7, … }
-//   any spec + multiple: true                              [ … ] of that type (multi-select enums, lists)
+// Shared definitions (schema/defs.schema.json), referenced with $ref:
+//   ai-extractor:range           { "min": 0.5, "max": 5 }   { "min": 3, "max": null, "minExclusive": true }  (> 3)
+//   ai-extractor:integer-range   same, integer bounds
+//   ai-extractor:reference       { "publisher": "3GPP", "document": "TS 36.104", "version": "11.2.0", "section": "6.6.2" }
+//
+// Examples of field schemas:
+//   { "type": "number", "minimum": 0 }                                    46
+//   { "type": "integer", "minimum": 1 }                                   3
+//   { "enum": ["linear", "circular"] }                                    "linear"
+//   { "type": "array", "items": { "type": "number" }, "minItems": 1 }     [-45, 45]
+//   { "type": "object", "properties": { "ka": { "type": "number" } } }    { "ka": 0.7 }
+//   { "$ref": "ai-extractor:range", "properties": { "min": { "minimum": 0 } } }
 
-export const TYPES = ['number', 'integer', 'boolean', 'string', 'enum', 'range', 'reference', 'object'];
+export const DEF_PREFIX = 'ai-extractor:';
+export const DEFS = ['range', 'integer-range', 'reference'];
 export const REFERENCE_KEYS = ['publisher', 'document', 'version', 'section', 'title', 'url'];
-const RANGE_KEYS = ['min', 'max', 'minExclusive', 'maxExclusive'];
-const SPEC_KEYS = ['id', 'name', 'description', 'type', 'unit', 'values', 'of', 'properties', 'multiple', 'min', 'max'];
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -33,155 +33,176 @@ export function isValidUnit(unit) {
   return typeof unit === 'string' && /^[^\s()[\]{},;]+$/.test(unit);
 }
 
-/** Problems with a type spec itself (structural errors in extraction.json). */
-export function checkSpec(spec, where = 'spec') {
-  const errs = [];
-  if (!isObj(spec)) return [`${where} must be an object`];
-  if (!TYPES.includes(spec.type)) {
-    return [`${where}: "type" must be one of ${TYPES.join(', ')} (got ${JSON.stringify(spec.type)})`];
+// ------------------------------------------------------------------ reading schemas
+
+function pointer(root, ref) {
+  if (ref === '#') return root;
+  if (!ref.startsWith('#/')) return undefined;
+  let node = root;
+  for (const raw of ref.slice(2).split('/')) {
+    const key = decodeURIComponent(raw).replace(/~1/g, '/').replace(/~0/g, '~');
+    if (node === null || typeof node !== 'object' || !(key in node)) return undefined;
+    node = node[key];
   }
-  for (const k of Object.keys(spec)) if (!SPEC_KEYS.includes(k)) errs.push(`${where}: unknown key "${k}"`);
-  if (spec.unit !== undefined && spec.unit !== null) {
-    if (!isValidUnit(spec.unit)) {
-      errs.push(`${where}: unit ${JSON.stringify(spec.unit)} must be a single token (no spaces or brackets); put qualifiers in the field name or a note`);
-    }
-    if (!['number', 'integer', 'range'].includes(spec.type)) errs.push(`${where}: "unit" only applies to number, integer and range`);
-  }
-  if (spec.multiple !== undefined && typeof spec.multiple !== 'boolean') errs.push(`${where}: "multiple" must be a boolean`);
-  for (const k of ['min', 'max']) {
-    if (spec[k] === undefined) continue;
-    if (!isNum(spec[k])) errs.push(`${where}: "${k}" must be a number`);
-    if (!['number', 'integer', 'range'].includes(spec.type)) errs.push(`${where}: "${k}" only applies to number, integer and range`);
-  }
-  if (spec.type === 'enum') {
-    const ok = Array.isArray(spec.values) && spec.values.length > 0 && spec.values.every((v) => typeof v === 'string' && v.length > 0);
-    if (!ok) errs.push(`${where}: enum needs "values": a non-empty array of strings`);
-    else if (new Set(spec.values).size !== spec.values.length) errs.push(`${where}: enum "values" has duplicates`);
-  } else if (spec.values !== undefined) errs.push(`${where}: "values" only applies to enum`);
-  if (spec.type === 'range') {
-    if (spec.of !== undefined && !['number', 'integer'].includes(spec.of)) errs.push(`${where}: range "of" must be "number" or "integer"`);
-  } else if (spec.of !== undefined) errs.push(`${where}: "of" only applies to range`);
-  if (spec.type === 'object') {
-    if (!isObj(spec.properties) || !Object.keys(spec.properties).length) errs.push(`${where}: object needs "properties"`);
-    else for (const [k, sub] of Object.entries(spec.properties)) errs.push(...checkSpec(sub, `${where}.properties.${k}`));
-  } else if (spec.properties !== undefined) errs.push(`${where}: "properties" only applies to object`);
-  return errs;
+  return node;
 }
 
-/** Problems with a value against its spec (makes the attribute "flagged"). */
-export function checkValue(spec, value, path = 'value') {
-  if (spec.multiple) {
-    if (!Array.isArray(value)) return [`${path} must be an array (field is "multiple")`];
-    if (!value.length) return [`${path} is an empty array; use status "not_found" or "not_applicable" instead`];
-    return value.flatMap((v, i) => checkSingle(spec, v, `${path}[${i}]`));
+/**
+ * What a schema describes, as far as rendering/literal checks care:
+ * { kind, unit, schema, root, values?, integer?, properties?, items? }
+ * kind: number | integer | boolean | string | enum | range | reference | object | array | unknown
+ * (unknown = oneOf, free-form objects, …: values are walked generically).
+ */
+export function shapeOf(schema, root = schema, depth = 0) {
+  const base = { kind: 'unknown', unit: null, schema, root };
+  if (!isObj(schema) || depth > 32) return base;
+  const unit = typeof schema.unit === 'string' ? schema.unit : null;
+  const out = (o) => ({ ...base, unit, ...o });
+  const ref = schema.$ref;
+  if (typeof ref === 'string') {
+    if (ref === `${DEF_PREFIX}range`) return out({ kind: 'range', integer: false });
+    if (ref === `${DEF_PREFIX}integer-range`) return out({ kind: 'range', integer: true });
+    if (ref === `${DEF_PREFIX}reference`) return out({ kind: 'reference' });
+    const target = ref.startsWith('#') ? pointer(root, ref) : undefined;
+    if (!isObj(target)) return out({});
+    const s = shapeOf(target, root, depth + 1);
+    return unit ? { ...s, unit } : s;
   }
-  return checkSingle(spec, value, path);
-}
-
-function bounds(spec, n, path) {
-  const out = [];
-  if (spec.min !== undefined && n < spec.min) out.push(`${path} = ${n} is below the field minimum ${spec.min}`);
-  if (spec.max !== undefined && n > spec.max) out.push(`${path} = ${n} is above the field maximum ${spec.max}`);
-  return out;
-}
-
-function checkSingle(spec, v, path) {
-  const want = (what) => [`${path} must be ${what} (got ${JSON.stringify(v)})`];
-  switch (spec.type) {
+  if (Array.isArray(schema.enum)) return out({ kind: 'enum', values: schema.enum });
+  if ('const' in schema) return out({ kind: 'enum', values: [schema.const] });
+  let types = (Array.isArray(schema.type) ? schema.type : [schema.type]).filter((t) => t && t !== 'null');
+  if (types.length === 2 && types.includes('number') && types.includes('integer')) types = ['number'];
+  let type = types.length === 1 ? types[0] : null;
+  if (!types.length) type = isObj(schema.properties) ? 'object' : isObj(schema.items) ? 'array' : null;
+  switch (type) {
     case 'number':
-      return isNum(v) ? bounds(spec, v, path) : want('a number');
     case 'integer':
-      return Number.isInteger(v) ? bounds(spec, v, path) : want('an integer');
     case 'boolean':
-      return typeof v === 'boolean' ? [] : want('true or false');
     case 'string':
-      return typeof v === 'string' && v.trim() ? [] : want('a non-empty string');
-    case 'enum':
-      return spec.values.includes(v) ? [] : want(`one of ${spec.values.map((x) => JSON.stringify(x)).join(', ')}`);
-    case 'range': {
-      if (!isObj(v)) return want('a range object {"min": …, "max": …}');
-      const out = [];
-      for (const k of Object.keys(v)) if (!RANGE_KEYS.includes(k)) out.push(`${path}: unknown range key "${k}"`);
-      const int = spec.of === 'integer';
-      for (const k of ['min', 'max']) {
-        const b = v[k];
-        if (b === undefined || b === null) continue;
-        if (int ? !Number.isInteger(b) : !isNum(b)) out.push(`${path}.${k} must be ${int ? 'an integer' : 'a number'} or null`);
-        else out.push(...bounds(spec, b, `${path}.${k}`));
-      }
-      for (const k of ['minExclusive', 'maxExclusive']) {
-        if (v[k] !== undefined && typeof v[k] !== 'boolean') out.push(`${path}.${k} must be a boolean`);
-      }
-      const hasMin = isNum(v.min);
-      const hasMax = isNum(v.max);
-      if (!hasMin && !hasMax) out.push(`${path} needs at least one of "min" / "max"`);
-      if (hasMin && hasMax && v.min > v.max) out.push(`${path}: min ${v.min} > max ${v.max}`);
-      return out;
-    }
-    case 'reference': {
-      if (!isObj(v)) return want('a reference object {"document": …}');
-      const out = [];
-      if (typeof v.document !== 'string' || !v.document.trim()) out.push(`${path}.document must be a non-empty string`);
-      for (const [k, x] of Object.entries(v)) {
-        if (!REFERENCE_KEYS.includes(k)) out.push(`${path}: unknown reference key "${k}" (allowed: ${REFERENCE_KEYS.join(', ')})`);
-        else if (typeof x !== 'string') out.push(`${path}.${k} must be a string`);
-      }
-      return out;
-    }
-    case 'object': {
-      if (!isObj(v)) return want('an object');
-      const out = [];
-      for (const k of Object.keys(v)) if (!(k in spec.properties)) out.push(`${path}: unknown property "${k}"`);
-      for (const [k, sub] of Object.entries(spec.properties)) {
-        if (!(k in v) || v[k] === null) out.push(`${path}.${k} is missing`);
-        else out.push(...checkValue(sub, v[k], `${path}.${k}`));
-      }
-      return out;
-    }
+      return out({ kind: type });
+    case 'object':
+      return isObj(schema.properties) && Object.keys(schema.properties).length ? out({ kind: 'object', properties: schema.properties }) : out({});
+    case 'array':
+      return isObj(schema.items) ? out({ kind: 'array', items: schema.items }) : out({});
     default:
-      return [`${path}: unknown type ${spec.type}`];
+      return out({});
   }
+}
+
+/** Shape of a sub-schema; `inherit` = unit passed down (array items get the array's / field's unit). */
+function sub(parent, schema, inherit = null) {
+  const s = shapeOf(schema, parent.root);
+  return !s.unit && inherit ? { ...s, unit: inherit } : s;
+}
+
+/** Shape of a field's value; the field-level `unit` applies to the value (items of a list, bounds of a range). */
+export function fieldShape(field) {
+  const s = shapeOf(field?.schema);
+  return field?.unit ? { ...s, unit: field.unit } : s;
+}
+
+const UNKNOWN = { kind: 'unknown', unit: null, schema: null, root: null };
+
+/** Call fn(shape, value, path) on every leaf of a value, guided by its field schema. */
+export function visit(field, value, fn) {
+  const go = (shape, v, path) => {
+    if (v === null || v === undefined) return;
+    if (shape.kind === 'object' && isObj(v)) {
+      for (const [k, s] of Object.entries(shape.properties)) go(sub(shape, s), v[k], `${path}.${k}`);
+      return;
+    }
+    if (shape.kind === 'array' && Array.isArray(v)) {
+      const it = sub(shape, shape.items, shape.unit);
+      v.forEach((x, i) => go(it, x, `${path}[${i}]`));
+      return;
+    }
+    if (shape.kind === 'unknown' && (Array.isArray(v) || isObj(v))) {
+      for (const [k, x] of Object.entries(v)) go(UNKNOWN, x, Array.isArray(v) ? `${path}[${k}]` : `${path}.${k}`);
+      return;
+    }
+    fn(shape, v, path);
+  };
+  go(fieldShape(field), value, 'value');
 }
 
 /**
  * The literal pieces of a value that should be visible in the cited text.
  * `opaque` = the value cannot be checked literally (booleans), so a note is needed.
  */
-export function literalParts(spec, value) {
+export function literalParts(field, value) {
   const parts = { numbers: [], strings: [], opaque: false };
-  const walk = (s, v) => {
-    if (v === null || v === undefined) return;
-    if (s.multiple) {
-      for (const x of v) walk({ ...s, multiple: false }, x);
-      return;
+  visit(field, value, (shape, v) => {
+    if (shape.kind === 'range' && isObj(v)) {
+      if (isNum(v.min)) parts.numbers.push(v.min);
+      if (isNum(v.max)) parts.numbers.push(v.max);
+    } else if (shape.kind === 'reference' && isObj(v)) {
+      for (const k of REFERENCE_KEYS) if (typeof v[k] === 'string') parts.strings.push(v[k]);
+    } else if (typeof v === 'number') {
+      parts.numbers.push(v);
+    } else if (typeof v === 'string') {
+      // enum identifiers like "small_cell" are matched as "small cell"
+      parts.strings.push(shape.kind === 'enum' ? v.replace(/_/g, ' ') : v);
+    } else {
+      parts.opaque = true; // booleans, objects we can't read
     }
-    switch (s.type) {
+  });
+  return parts;
+}
+
+/** Problems JSON Schema can't express: range min <= max (anywhere in the value). */
+export function rangeIssues(field, value) {
+  const out = [];
+  visit(field, value, (shape, v, path) => {
+    if (shape.kind === 'range' && isObj(v) && isNum(v.min) && isNum(v.max) && v.min > v.max) {
+      out.push(`${path}: min ${v.min} > max ${v.max}`);
+    }
+  });
+  return out;
+}
+
+/**
+ * Can `path` (e.g. [] or ["min"] or ["ka"]) inside a field be used as a number in a check?
+ * @returns {string|null} why not, or null when it is numeric
+ */
+export function numericPathProblem(field, path) {
+  let shape = fieldShape(field);
+  const at = (i) => [field.id, ...path.slice(0, i)].join('.');
+  for (let i = 0; i <= path.length; i++) {
+    const key = path[i];
+    const last = i === path.length;
+    switch (shape.kind) {
       case 'number':
       case 'integer':
-        parts.numbers.push(v);
-        break;
-      case 'range':
-        if (isNum(v.min)) parts.numbers.push(v.min);
-        if (isNum(v.max)) parts.numbers.push(v.max);
-        break;
-      case 'string':
-        parts.strings.push(v);
-        break;
+        return last ? null : `"${at(i)}" is a number; it has no ".${key}"`;
       case 'enum':
-        parts.strings.push(String(v).replace(/_/g, ' '));
-        break;
-      case 'reference':
-        for (const k of REFERENCE_KEYS) if (typeof v[k] === 'string') parts.strings.push(v[k]);
-        break;
+        if (!shape.values.every((v) => typeof v === 'number')) return `"${at(i)}" is an enum of strings, not a number`;
+        return last ? null : `"${at(i)}" is a number; it has no ".${key}"`;
+      case 'range':
+        if (last) return `"${at(i)}" is a range; use "${at(i)}.min" or "${at(i)}.max"`;
+        if (key !== 'min' && key !== 'max') return `"${at(i)}" is a range; only ".min" and ".max" can be used`;
+        return i + 1 === path.length ? null : `"${at(i + 1)}" is a number; it has no ".${path[i + 1]}"`;
       case 'object':
-        for (const [k, sub] of Object.entries(s.properties)) walk(sub, v[k]);
+        if (last) return `"${at(i)}" is an object; reference one of its properties (${Object.keys(shape.properties).map((k) => `"${at(i)}.${k}"`).join(', ')})`;
+        if (!(key in shape.properties)) return `"${at(i)}" has no property "${key}"`;
+        shape = sub(shape, shape.properties[key]);
         break;
+      case 'array':
+        return `"${at(i)}" is a list; lists can't be used in checks`;
       default:
-        parts.opaque = true;
+        return `"${at(i)}" is a ${shape.kind === 'unknown' ? 'value of unsupported shape' : shape.kind}, not a number`;
     }
-  };
-  walk(spec, value);
-  return parts;
+  }
+  return null;
+}
+
+/** Read `path` inside a value (undefined/null → null). */
+export function valueAtPath(value, path) {
+  let v = value;
+  for (const k of path) {
+    if (!isObj(v)) return null;
+    v = v[k];
+  }
+  return v === undefined ? null : v;
 }
 
 // ------------------------------------------------------------------ display
@@ -194,91 +215,133 @@ export function withUnit(text, unit) {
   return GLUED_UNITS.has(unit) ? `${text}${unit}` : `${text} ${unit}`;
 }
 
-/** Human-readable rendering of a typed value (viewer, CSV reference cells). */
-export function formatValue(spec, value, { unit = true } = {}) {
-  if (value === null || value === undefined) return '—';
-  if (!spec) return typeof value === 'object' ? JSON.stringify(value) : String(value);
-  if (spec.multiple && Array.isArray(value)) {
-    const one = { ...spec, multiple: false };
-    // Symbols like ° and % go on every item ("-45°, 45°"); word units once at the end ("43, 46 dBm").
-    if (unit && GLUED_UNITS.has(spec.unit)) return value.map((v) => formatValue(one, v)).join(', ');
-    const inner = value.map((v) => formatValue(one, v, { unit: false })).join(', ');
-    return unit ? withUnit(inner, spec.unit) : inner;
-  }
-  const u = (t) => (unit ? withUnit(t, spec.unit) : t);
-  switch (spec.type) {
+function generic(v) {
+  return typeof v === 'object' ? JSON.stringify(v) : String(v);
+}
+
+function fmt(shape, v, unit = true) {
+  if (v === null || v === undefined) return '—';
+  const u = (t) => (unit ? withUnit(t, shape.unit) : t);
+  switch (shape.kind) {
     case 'number':
     case 'integer':
-      return u(String(value));
+      return typeof v === 'number' ? u(String(v)) : generic(v);
     case 'boolean':
-      return value ? 'yes' : 'no';
+      return typeof v === 'boolean' ? (v ? 'yes' : 'no') : generic(v);
+    case 'enum':
+    case 'string':
+      return typeof v === 'number' ? u(String(v)) : generic(v);
     case 'range': {
-      const hasMin = isNum(value.min);
-      const hasMax = isNum(value.max);
-      if (hasMin && hasMax) {
-        const lo = value.minExclusive ? '>' : '';
-        const hi = value.maxExclusive ? ' (excl.)' : '';
-        return u(`${lo}${value.min}–${value.max}${hi}`);
-      }
-      if (hasMin) return u(`${value.minExclusive ? '>' : '≥'} ${value.min}`);
-      return u(`${value.maxExclusive ? '<' : '≤'} ${value.max}`);
+      if (!isObj(v)) return generic(v);
+      const hasMin = isNum(v.min);
+      const hasMax = isNum(v.max);
+      if (hasMin && hasMax) return u(`${v.minExclusive ? '>' : ''}${v.min}–${v.max}${v.maxExclusive ? ' (excl.)' : ''}`);
+      if (hasMin) return u(`${v.minExclusive ? '>' : '≥'} ${v.min}`);
+      if (hasMax) return u(`${v.maxExclusive ? '<' : '≤'} ${v.max}`);
+      return generic(v);
     }
     case 'reference': {
-      let s = [value.publisher, value.document].filter(Boolean).join(' ');
-      if (value.version) s += ` v${value.version.replace(/^v\.?/i, '')}`;
-      if (value.section) s += /^\d/.test(value.section) ? ` § ${value.section}` : `, ${value.section}`;
-      if (value.title) s += ` (${value.title})`;
+      if (!isObj(v)) return generic(v);
+      let s = [v.publisher, v.document].filter(Boolean).join(' ');
+      if (v.version) s += ` v${String(v.version).replace(/^v\.?/i, '')}`;
+      if (v.section) s += /^\d/.test(v.section) ? ` § ${v.section}` : `, ${v.section}`;
+      if (v.title) s += ` (${v.title})`;
       return s;
     }
     case 'object':
-      return Object.entries(spec.properties)
-        .map(([k, sub]) => `${k} = ${formatValue(sub, value[k])}`)
+      if (!isObj(v)) return generic(v);
+      return Object.entries(shape.properties)
+        .filter(([k]) => k in v)
+        .map(([k, s]) => `${k} = ${fmt(sub(shape, s), v[k])}`)
         .join(', ');
+    case 'array': {
+      if (!Array.isArray(v)) return generic(v);
+      const it = sub(shape, shape.items, shape.unit);
+      // Symbols like ° and % go on every item ("-45°, 45°"); word units once at the end ("43, 46 dBm").
+      if (unit && GLUED_UNITS.has(it.unit)) return v.map((x) => fmt(it, x)).join(', ');
+      const inner = v.map((x) => fmt(it, x, false)).join(', ');
+      return unit ? withUnit(inner, it.unit) : inner;
+    }
     default:
-      return String(value);
+      return generic(v);
   }
 }
 
-/** Short description of a type spec, e.g. "number [dBm]", "range⟨integer⟩", "enum: linear | circular". */
-export function describeType(spec) {
-  if (!spec) return '';
-  let s = spec.type;
-  if (spec.type === 'range') s += `⟨${spec.of ?? 'number'}⟩`;
-  if (spec.type === 'enum') s += `: ${spec.values.join(' | ')}`;
-  if (spec.type === 'object') s += ` {${Object.keys(spec.properties).join(', ')}}`;
-  if (spec.multiple) s = `list of ${s}`;
-  if (spec.unit) s += ` [${spec.unit}]`;
-  if (spec.min !== undefined || spec.max !== undefined) s += ` (${spec.min ?? '−∞'}…${spec.max ?? '∞'})`;
-  return s;
+/** Human-readable rendering of a typed value (viewer, CSV cells). `field` = { schema, unit }. */
+export function formatValue(field, value, { unit = true } = {}) {
+  if (value === null || value === undefined) return '—';
+  if (!field?.schema) return generic(value);
+  return fmt(fieldShape(field), value, unit);
+}
+
+function bounds(schema) {
+  const b = [];
+  if (isNum(schema.minimum)) b.push(`≥ ${schema.minimum}`);
+  if (isNum(schema.exclusiveMinimum)) b.push(`> ${schema.exclusiveMinimum}`);
+  if (isNum(schema.maximum)) b.push(`≤ ${schema.maximum}`);
+  if (isNum(schema.exclusiveMaximum)) b.push(`< ${schema.exclusiveMaximum}`);
+  return b.length ? ` ${b.join(', ')}` : '';
+}
+
+function describe(shape) {
+  switch (shape.kind) {
+    case 'number':
+    case 'integer':
+      return shape.kind + bounds(shape.schema);
+    case 'range':
+      return `range⟨${shape.integer ? 'integer' : 'number'}⟩`;
+    case 'enum':
+      return `enum: ${shape.values.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' | ')}`;
+    case 'object':
+      return `object {${Object.keys(shape.properties).join(', ')}}`;
+    case 'array':
+      return `list of ${describe(sub(shape, shape.items))}`;
+    case 'unknown':
+      return 'JSON Schema';
+    default:
+      return shape.kind;
+  }
+}
+
+/** Short description of a field's type, e.g. "number ≥ 0 [m]", "range⟨integer⟩ [km]", "enum: linear | circular". */
+export function describeType(field) {
+  if (!field?.schema) return '';
+  const shape = fieldShape(field);
+  return describe(shape) + (shape.unit ? ` [${shape.unit}]` : '');
 }
 
 // ------------------------------------------------------------------ flat export (CSV)
 
-/** Columns for one field: [{ header, get(value) }]. Ranges and objects are split into sub-columns. */
-export function columnsFor(spec, id) {
-  const head = (name, unit) => (unit ? `${name} [${unit}]` : name);
-  if (spec.multiple) {
-    return [{ header: head(id, spec.unit), get: (v) => (Array.isArray(v) ? v.map((x) => scalarCell({ ...spec, multiple: false }, x)).join('; ') : '') }];
-  }
-  switch (spec.type) {
+const head = (name, unit) => (unit ? `${name} [${unit}]` : name);
+
+function cell(shape, v) {
+  if (v === null || v === undefined) return '';
+  return typeof v === 'object' ? fmt(shape, v, false) : v;
+}
+
+function columns(shape, id) {
+  switch (shape.kind) {
     case 'range':
       return [
-        { header: head(`${id}.min`, spec.unit), get: (v) => (isNum(v?.min) ? v.min : '') },
-        { header: head(`${id}.max`, spec.unit), get: (v) => (isNum(v?.max) ? v.max : '') },
-        { header: `${id}.minExclusive`, get: (v) => (v ? Boolean(v.minExclusive) : '') },
-        { header: `${id}.maxExclusive`, get: (v) => (v ? Boolean(v.maxExclusive) : '') },
+        { header: head(`${id}.min`, shape.unit), get: (v) => (isNum(v?.min) ? v.min : '') },
+        { header: head(`${id}.max`, shape.unit), get: (v) => (isNum(v?.max) ? v.max : '') },
+        { header: `${id}.minExclusive`, get: (v) => (isObj(v) ? Boolean(v.minExclusive) : '') },
+        { header: `${id}.maxExclusive`, get: (v) => (isObj(v) ? Boolean(v.maxExclusive) : '') },
       ];
     case 'object':
-      return Object.entries(spec.properties).flatMap(([k, sub]) =>
-        columnsFor(sub, `${id}.${k}`).map((c) => ({ header: c.header, get: (v) => (v ? c.get(v[k]) : '') })),
+      return Object.entries(shape.properties).flatMap(([k, s]) =>
+        columns(sub(shape, s), `${id}.${k}`).map((c) => ({ header: c.header, get: (v) => (isObj(v) ? c.get(v[k]) : '') })),
       );
+    case 'array': {
+      const it = sub(shape, shape.items, shape.unit);
+      return [{ header: head(id, it.unit), get: (v) => (Array.isArray(v) ? v.map((x) => cell(it, x)).join('; ') : '') }];
+    }
     default:
-      return [{ header: head(id, spec.unit), get: (v) => scalarCell(spec, v) }];
+      return [{ header: head(id, shape.unit), get: (v) => cell(shape, v) }];
   }
 }
 
-function scalarCell(spec, v) {
-  if (v === null || v === undefined) return '';
-  if (spec.type === 'reference' || spec.type === 'range' || spec.type === 'object') return formatValue(spec, v, { unit: false });
-  return v;
+/** Columns for one field: [{ header, get(value) }]. Ranges and objects are split into sub-columns. */
+export function columnsFor(field, id = field.id) {
+  return columns(fieldShape(field), id);
 }

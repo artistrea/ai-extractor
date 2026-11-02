@@ -5,7 +5,7 @@
 //   GET /pdfjs/*                  pdf.js build served from the installed pdfjs-dist
 //   GET /api/reviews              list of extractions with summaries
 //   GET /api/reviews/<slug>       full review (validated fresh on every request)
-//   GET /api/reviews/<slug>/export.json|.csv  typed data export
+//   GET /api/reviews/<slug>/export.json|.csv|.schema.json  typed data export (+ its JSON Schema)
 //   GET /lib/types.js             shared type helpers (src/types.js)
 //   GET /files/<slug>/source.pdf  the cited document
 
@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { PDFJS_DIR } from './pdf.js';
 import { FILES, defaultRoot, listSlugs, isValidSlug, extractionDir, exists, readJson } from './store.js';
 import { validateExtraction } from './validate.js';
-import { exportData, exportCsv } from './export.js';
+import { exportData, exportCsv, exportSchema } from './export.js';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const VIEWER_DIR = path.join(SRC_DIR, '..', 'viewer');
@@ -50,7 +50,7 @@ export function createServer({ root = defaultRoot() } = {}) {
       if (p === '/api/reviews') return sendJson(res, await listReviews(root));
       if (p === '/lib/types.js') return serveFile(res, path.join(SRC_DIR, 'types.js'));
 
-      let m = /^\/api\/reviews\/([^/]+)(?:\/export\.(json|csv))?$/.exec(p);
+      let m = /^\/api\/reviews\/([^/]+)(?:\/export\.(json|csv|schema\.json))?$/.exec(p);
       if (m) {
         if (!isValidSlug(m[1])) return send(res, 400, 'Bad slug');
         const { review, errors } = await validateExtraction({ slug: m[1], root, write: false }).catch((e) => ({
@@ -61,6 +61,10 @@ export function createServer({ root = defaultRoot() } = {}) {
         if (m[2] === 'json') {
           res.setHeader('Content-Disposition', `attachment; filename="${m[1]}.json"`);
           return sendJson(res, exportData(review));
+        }
+        if (m[2] === 'schema.json') {
+          res.setHeader('Content-Disposition', `attachment; filename="${m[1]}.schema.json"`);
+          return sendJson(res, exportSchema(review));
         }
         if (m[2] === 'csv') {
           res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${m[1]}.csv"` });
