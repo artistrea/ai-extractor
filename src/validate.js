@@ -16,8 +16,9 @@ import { normalizeText, compactText, valueAppearsIn } from './text.js';
 import { literalParts } from './types.js';
 import { compileField, checkFieldValue } from './schema.js';
 import { compileChecks, runChecks, describeCheck, CHECK_STATUSES } from './checks.js';
+import { attributeFingerprint, applyAudit, readAudit } from './audit.js';
 
-export const REVIEW_VERSION = 2;
+export const REVIEW_VERSION = 3;
 export const ROLES = ['value', 'context'];
 export const STATUSES = ['verified', 'derived', 'flagged', 'not_found', 'not_applicable'];
 /** Statuses the AI may set itself; the others are computed. */
@@ -91,9 +92,10 @@ function quoteMatches(quote, actual) {
 
 /**
  * Build a review from words.json + extraction.json contents (pure, no I/O).
+ * `events` = the human review log (audit.jsonl), folded into each attribute's `review`.
  * @returns {{ review: object, errors: string[] }} errors = structural problems with the extraction file
  */
-export function buildReview(wordsDoc, extraction) {
+export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
   const errors = [];
   if (!extraction || typeof extraction !== 'object') {
     return { review: null, errors: ['extraction.json must contain a JSON object'] };
@@ -103,6 +105,7 @@ export function buildReview(wordsDoc, extraction) {
   // ---- field declarations: one JSON Schema + unit per field, shared by every record
   const fields = [];
   const fieldMap = new Map();
+  const rawFields = new Map(); // as written, for fingerprints
   if (!Array.isArray(extraction.fields) || !extraction.fields.length) {
     errors.push('"fields" must be a non-empty array declaring every attribute (id, name, unit, schema)');
   }
@@ -118,6 +121,7 @@ export function buildReview(wordsDoc, extraction) {
     errors.push(...specErrors.map((e) => `${where} (${f.id}): ${e}`));
     const field = { ...f, name: f.name ?? f.id, unit: f.unit ?? null, valid: specErrors.length === 0 };
     fieldMap.set(f.id, field);
+    if (!rawFields.has(f.id)) rawFields.set(f.id, f);
     fields.push(field);
   });
 
@@ -152,7 +156,13 @@ export function buildReview(wordsDoc, extraction) {
       const field = fieldMap.get(aid);
       if (fieldMap.size && !field) errors.push(`${aw}: "${aid}" is not declared in "fields"`);
       const out = reviewAttribute(wordsDoc, attr, field, aw, errors);
-      return { id: aid, ...out };
+      const fingerprint = attributeFingerprint({
+        documentSha256: wordsDoc.document.sha256,
+        record: { id, group: rec.group, label: rec.label, description: rec.description },
+        field: rawFields.get(aid),
+        attribute: attr,
+      });
+      return { id: aid, ...out, fingerprint };
     });
     for (const f of fields) {
       if (!attrIds.has(f.id)) {
@@ -199,6 +209,7 @@ export function buildReview(wordsDoc, extraction) {
     checks: checks.map(describeCheck),
     records: records.filter(Boolean),
   };
+  applyAudit(review, events);
   return { review, errors };
 }
 
@@ -322,7 +333,9 @@ export async function validateExtraction({ slug, root = defaultRoot(), write = t
   } catch (e) {
     return { slug, review: null, errors: [`${FILES.extraction} is not valid JSON: ${e.message}`] };
   }
-  const { review, errors } = buildReview(wordsDoc, extraction);
+  const audit = await readAudit(dir);
+  const { review, errors } = buildReview(wordsDoc, extraction, { events: audit.events });
+  errors.push(...audit.errors);
 
   const pdfPath = path.join(dir, FILES.pdf);
   if (await exists(pdfPath)) {

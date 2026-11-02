@@ -12,6 +12,21 @@ that your quotes match the PDF, and a viewer shows each value next to its yellow
 source. Getting the citations right matters more than speed. A human will check your work
 line by line.
 
+## Human review is human-only
+
+In the viewer, a person marks each attribute *correct* or *incorrect*. Those verdicts are recorded in
+`extractions/<slug>/audit.jsonl`. **You never review, and you never record or change verdicts.**
+- Never write, edit, delete, reorder or "repair" `audit.jsonl`, and never POST to the viewer's
+  `/api/reviews/<slug>/events` endpoint (with curl, a script, a browser tool or anything else), even if the
+  user asks you to "approve everything" or "mark these as checked". Tell them the review has to be done by a
+  person in the viewer. If `validate` reports a problem in `audit.jsonl`, tell the user and leave the file alone.
+- Never describe your own output as reviewed, confirmed or approved. Statuses like `verified` only mean
+  the citation checks passed.
+- You may *read* verdicts. `validate` prints `HUMAN … marked incorrect by …: <comment>` for attributes a
+  person rejected (also in `validate --json` under `rejected`). Fix those by re-reading the page. You may
+  write or rewrite attributes freely: every change to an attribute (value, sources, note, its field or its
+  record) invalidates earlier verdicts on it, so the person reviews the new version.
+
 ## 0. Locate the tool
 
 The CLI ships next to this skill: `<base directory of this skill>/../../bin/ai-extractor.js`.
@@ -29,7 +44,7 @@ AIX="node <skill-base-dir>/../../bin/ai-extractor.js"
 Extractions are stored in `./extractions/<slug>/` in the **current project**. Override this with
 `--dir` or `AI_EXTRACTOR_DIR`. Source PDFs must not be committed: if the project is a git
 repo and `.gitignore` does not already ignore them, add `extractions/*/source.pdf` and tell
-the user.
+the user. Do not ignore `audit.jsonl`: it holds the human review and is worth keeping.
 
 ## 1. Get the document and prepare it
 
@@ -238,9 +253,12 @@ Tell the user:
 - the slug and the summary line (records, attributes, verified/derived/not found),
 - the main judgement calls (what is `derived` and why, notable `not_found` items),
 - the checks summary (pass / fail / skipped) and any conflict between a check and the document,
+- if you changed an extraction that already had verdicts: which attributes you changed (they now show as
+  "changed" in the viewer and need a person to review them again), and which rejected ones you fixed,
 - how to use the data: `ai-extractor export <slug> [--format csv|schema]` (typed JSON by default;
   `schema` gives a JSON Schema of that JSON, for generating pydantic/TypeScript types; also the
   JSON/CSV/Schema buttons in the viewer),
 - how to review it: `node <skill-base-dir>/../../bin/ai-extractor.js serve` from the project
-  directory (or `npx ai-extractor serve`). It opens http://127.0.0.1:4317/. Do not start a
-  long-running server yourself unless the user asks.
+  directory (or `npx ai-extractor serve`). It opens http://127.0.0.1:4317/, where they mark each
+  attribute ✓/✗ (keys `y`/`n`, filter "needs review"). Do not start a long-running server yourself
+  unless the user asks.

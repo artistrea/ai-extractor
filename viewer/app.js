@@ -53,6 +53,7 @@ async function renderList() {
             STATUSES.map((s) =>
               r.summary[s] ? h('span.status-badge', { class: `status-badge status-${s}` }, `${r.summary[s]} ${STATUS_LABEL[s]}`) : null,
             ),
+            reviewProgress(r.summary),
           )
         : h('div.card-summary', {}, r.state === 'prepared' ? 'Prepared — waiting for extraction.json' : `Invalid: ${(r.errors ?? []).join('; ')}`),
       h(
@@ -67,6 +68,22 @@ async function renderList() {
     list.append(card);
   }
   clear(app).append(h('div.list-page', {}, h('h1', {}, 'Reviews'), list));
+}
+
+/** Human review progress: confirmed / total, plus what still needs a person. */
+function reviewProgress(summary) {
+  const rv = summary.review;
+  if (!rv) return null;
+  const pct = summary.attributes ? Math.round((100 * rv.confirmed) / summary.attributes) : 0;
+  const todo = rv.unreviewed + rv.outdated;
+  return h(
+    'span.card-review',
+    { title: `${rv.confirmed} confirmed · ${rv.rejected} incorrect · ${rv.outdated} changed since review · ${rv.unreviewed} unreviewed` },
+    h('span.progress', {}, h('span.progress-bar', { style: { width: `${pct}%` } })),
+    `${rv.confirmed}/${summary.attributes} confirmed`,
+    rv.rejected ? h('span.card-review-bad', {}, ` · ${rv.rejected} incorrect`) : null,
+    todo ? ` · ${todo} to review` : null,
+  );
 }
 
 window.addEventListener('hashchange', route);

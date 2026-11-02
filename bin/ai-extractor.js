@@ -20,13 +20,17 @@ Usage:
   ai-extractor validate <slug> [--json]
       Check extraction.json citations against the PDF and write review.json.
       Exits 1 if anything is flagged or the file is malformed.
+      Also lists attributes a human reviewer marked incorrect (with their comment).
   ai-extractor export <slug> [--format json|csv|schema] [--out <file>]
       Typed values per record (fields declare a JSON Schema + unit). Flagged values are exported as null.
       --format schema: JSON Schema of the JSON export (for datamodel-code-generator, json-schema-to-typescript…).
   ai-extractor list
       List extractions and their verification summary.
-  ai-extractor serve [--port <n>] [--host <h>] [--no-open]
-      Start the read-only review viewer (default http://127.0.0.1:4317/).
+  ai-extractor serve [--port <n>] [--host <h>] [--no-open] [--reviewer <name>] [--read-only]
+      Start the review viewer (default http://127.0.0.1:4317/). People mark attributes
+      correct/incorrect there; verdicts go to <slug>/audit.jsonl. There is no command to write
+      verdicts: review is human-only. Reviewer name: --reviewer, $AI_EXTRACTOR_REVIEWER,
+      git user.name, or the OS user. --read-only disables marking.
 
 Common options:
   --dir <path>   Extraction workspace (default: $AI_EXTRACTOR_DIR or ./extractions)
@@ -48,6 +52,8 @@ const { values: opts, positionals } = parseArgs({
     port: { type: 'string' },
     host: { type: 'string' },
     'no-open': { type: 'boolean', default: false },
+    reviewer: { type: 'string' },
+    'read-only': { type: 'boolean', default: false },
     help: { type: 'boolean', short: 'h', default: false },
   },
 });
@@ -98,7 +104,7 @@ async function main() {
       if (!slug) throw usage('validate needs <slug>');
       const { review, errors } = await validateExtraction({ slug, root });
       if (opts.json) {
-        console.log(JSON.stringify({ errors, summary: review?.summary, flagged: flaggedList(review) }, null, 2));
+        console.log(JSON.stringify({ errors, summary: review?.summary, flagged: flaggedList(review), rejected: rejectedList(review) }, null, 2));
       } else {
         printValidation(slug, review, errors);
       }
@@ -147,8 +153,10 @@ async function main() {
         root,
         port: opts.port ? Number(opts.port) : 4317,
         host: opts.host ?? '127.0.0.1',
+        readOnly: opts['read-only'],
+        reviewer: opts.reviewer,
       });
-      console.log(`ai-extractor viewer: ${url}`);
+      console.log(`ai-extractor viewer: ${url}${opts['read-only'] ? '  (read-only)' : ''}`);
       console.log(`Serving extractions from ${root}  (Ctrl+C to stop)`);
       if (!opts['no-open']) openBrowser(url);
       return new Promise(() => {}); // run until killed
@@ -161,7 +169,23 @@ async function main() {
 function summaryLine(s) {
   return `${s.records} records, ${s.attributes} attributes: ${s.verified} verified, ${s.derived} derived, ${s.flagged} flagged, ${s.not_found} not found, ${s.not_applicable ?? 0} n/a${
     s.checks && s.checks.pass + s.checks.fail + s.checks.skipped ? `; checks: ${s.checks.pass} pass, ${s.checks.fail} fail, ${s.checks.skipped} skipped` : ''
+  }${
+    s.review ? `; human review: ${s.review.confirmed} confirmed, ${s.review.rejected} incorrect, ${s.review.outdated} changed since review, ${s.review.unreviewed} unreviewed` : ''
   }`;
+}
+
+/** Attributes a human marked incorrect (still current: fixing the attribute makes them "outdated"). */
+function rejectedList(review) {
+  if (!review) return [];
+  const out = [];
+  for (const r of review.records) {
+    for (const a of r.attributes) {
+      if (a.review?.state === 'rejected') {
+        out.push({ record: r.id, attribute: a.id, name: a.name, by: a.review.latest.by, at: a.review.latest.at, comment: a.review.latest.comment });
+      }
+    }
+  }
+  return out;
 }
 
 function flaggedList(review) {
@@ -185,6 +209,9 @@ function printValidation(slug, review, errors) {
   const checkNames = new Map((review.checks ?? []).map((c) => [c.id, c.name]));
   for (const r of review.records) {
     for (const c of r.checks ?? []) if (c.status === 'fail') console.log(`CHECK  ${r.id} / ${checkNames.get(c.id) ?? c.id}: ${c.detail}`);
+  }
+  for (const x of rejectedList(review)) {
+    console.log(`HUMAN  ${x.record} / ${x.attribute} (${x.name}) marked incorrect by ${x.by}${x.comment ? `: ${x.comment}` : ' (no comment)'}`);
   }
   console.log(`${slug}: ${summaryLine(review.summary)}`);
   console.log(errors.length || review.summary.flagged ? 'Validation FAILED.' : 'Validation passed. Wrote review.json.');

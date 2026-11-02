@@ -36,6 +36,62 @@ PDF ──prepare──▶ words.json + text/page-NNN.txt      every word gets a
   values read from the wrong cell even when their type is fine. The viewer lists the checks per record
   with the values filled in (`59 = 46 + 16 − 3 = 59`), and hovering one highlights the values involved.
 - **Statuses:** `verified` · `derived` · `flagged` · `not_found` · `not_applicable`; checks: `pass` · `fail` · `skipped`.
+- **Human review is human-only.** In the viewer, a person marks each attribute *correct* or *incorrect*.
+  Agents may write and rewrite `extraction.json`, but they never record verdicts. A verdict is tied to
+  a fingerprint of the attribute, so if the agent changes the attribute afterwards, the verdict no
+  longer counts and the attribute goes back to *needs review*. Review states:
+  `unreviewed` · `outdated` (changed since it was reviewed) · `rejected` · `confirmed`.
+
+## Human review
+
+Every attribute in `review.json` carries a `fingerprint`: the sha256 of the attribute as the agent wrote it
+(value, status, note, `derived`, sources), plus its field declaration (name, unit, schema), its record's
+id/group/label/description, and the PDF's sha256. A verdict stores the fingerprint the reviewer saw.
+It only counts while the fingerprint still matches. Otherwise the attribute is `outdated`.
+
+Verdicts are appended to `extractions/<slug>/audit.jsonl`, one JSON event per line, and are never
+rewritten:
+
+```json
+{"v":1,"id":"…","type":"verdict","at":"2026-11-02T18:00:00.000Z","by":"Artur","target":{"record":"1_2ghz-suburban","attribute":"antenna_height"},"fingerprint":"9f2c…","verdict":"incorrect","comment":"This is the 2 GHz column"}
+```
+
+- `verdict` is `correct`, `incorrect` or `cleared` (undo). The latest event for the current fingerprint wins.
+- The only way to write events is the viewer (`POST /api/reviews/<slug>/events`). The server stamps
+  `id`/`at`/`by`, and it rejects a verdict whose fingerprint no longer matches the file on disk (HTTP 409).
+  So you can't confirm a value that changed after you loaded the page. There is no CLI or library
+  command that writes verdicts, and the skill forbids agents from editing `audit.jsonl`. This is a policy,
+  not cryptography: anyone with write access to the folder can still edit the file.
+- The reviewer name is `serve --reviewer <name>`, else `$AI_EXTRACTOR_REVIEWER`, else `git config user.name`,
+  else the OS user. `serve --read-only` disables writes, e.g. for sharing a viewer.
+- Agents can *read* verdicts: `validate` lists `incorrect` attributes with the reviewer's comment, so the
+  agent can fix them. The fix changes the fingerprint, which sends the attribute back for re-review.
+
+## Roadmap
+
+The long-term goal is a reusable tool that works across many projects and many documents. New capabilities
+plug into two extension points, so they don't spread through the code:
+
+1. **Audit events** (`src/audit.js`): each event type (`verdict` today) registers how to validate a
+   submitted event and how to fold the log into the review. A new kind of human action is a new entry,
+   with no new file format and no new endpoint.
+2. **Attribute actions** (`viewer/actions.js`): each action registers its menu items (name + shortcut), a
+   state badge, tooltip lines and a filter dimension. The review screen builds the ⋯ menu, the key bindings
+   and the shortcut list from the same item declarations, so no shortcut is undocumented, and clashing keys
+   are reported in the console.
+
+Planned, not built yet:
+
+- **Resolve a reference from another document.** Values like "see 3GPP TS 36.104 § 6.6.2" become a link to
+  another extraction (possibly in another project), and the value is resolved there with its own citations.
+- **Multi-user review.** Require N independent verdicts per attribute, possibly with reviewers not seeing
+  each other's verdicts first, to reduce bias and single-reviewer errors. The event log already records `by`
+  per verdict, so this only changes how verdicts fold into a state.
+- **Ask an agent from the browser.** A per-attribute chat/request popup ("this is the wrong column") that
+  becomes an event the agent picks up. The agent edits `extraction.json`, and the human re-reviews.
+- **Editing in the viewer.** Corrections made by a human, recorded as events.
+- Typed export filtered by review state (e.g. only `confirmed` values), cross-record checks, a shared check
+  library, and a pydantic export of checks.
 
 ## Install
 
@@ -79,10 +135,10 @@ npx ai-extractor serve            # or: node /path/to/ai-extractor/bin/ai-extrac
 |---|---|
 | `prepare <pdf-or-url> [--slug s] [--title t] [--force]` | Copy the PDF into `extractions/<slug>/` and index every word |
 | `find <slug> <text> [--page n]` | Print citable refs (`p12:56-57`) for text |
-| `validate <slug> [--json]` | Check `extraction.json`, write `review.json`; exit 1 on problems |
+| `validate <slug> [--json]` | Check `extraction.json`, write `review.json`; exit 1 on problems. Also lists attributes a human marked incorrect |
 | `export <slug> [--format json\|csv\|schema] [--out f]` | Typed values per record (flagged values → `null`), or the JSON Schema of that export |
 | `list` | Extractions and their summaries |
-| `serve [--port 4317] [--no-open]` | Read-only review viewer |
+| `serve [--port 4317] [--no-open] [--reviewer name] [--read-only]` | Review viewer; people mark attributes correct/incorrect there |
 
 All commands accept `--dir <path>` (default `$AI_EXTRACTOR_DIR` or `./extractions`).
 
@@ -97,6 +153,14 @@ All commands accept `--dir <path>` (default `$AI_EXTRACTOR_DIR` or `./extraction
   marker shared by several attributes lists all of them.
 - **Click** a row to scroll the PDF to its source, or click a marker to jump to its row. Use ↑/↓ to step
   through attributes and +/−/0 to zoom. Deep links work: `#/r/<slug>/<record>/<attribute>`.
+- **Actions:** each row has a **⋯** menu (or press `M` on the selected row) listing every action with its
+  shortcut, e.g. *Mark correct* `Y` and *Mark incorrect…* `N`. Shortcuts also work directly on the selected row,
+  and all of them are listed under the filters. *Mark incorrect…* asks for an optional comment, which the agent
+  sees in `validate`. Choosing the active verdict again undoes it. The row shows the review state as a badge. Filter by **Status** and **Review**
+  (`unreviewed`, `changed`, `incorrect`, `confirmed`). **needs review** shows unreviewed + changed, and
+  alt-click a filter to show only that value. With a filter on, marking a row moves the selection to the
+  next one, so ↓/`y`/`n` is a fast review loop. Record chips show how many attributes still need review, and
+  the list page shows progress per extraction.
 
 ### Typed export
 
@@ -142,13 +206,17 @@ extractions/<slug>/
   text/page-NNN.txt AI-readable pages with word IDs (prepare)
   extraction.json   AI output: values + citations (schema/extraction.schema.json)
   review.json       resolved boxes + statuses (validate; the viewer recomputes it on every load)
+  audit.jsonl       human review log, append-only, written only by the viewer (keep it; commit it if you commit extractions)
 ```
 
 ### Library
 
 ```js
-import { prepare, validateExtraction, findText, startServer, exportData, exportCsv, checkValue } from 'ai-extractor';
+import { prepare, validateExtraction, findText, startServer, exportData, exportCsv, readAudit } from 'ai-extractor';
 ```
+
+The library can read the review log (`readAudit`, `applyAudit`, `attributeFingerprint`) but has no
+function that writes verdicts.
 
 ## Development
 
@@ -157,5 +225,5 @@ npm test          # node:test; builds fixture PDFs with known word positions (in
 node main.js      # viewer for ./extractions
 ```
 
-Layout: `src/` (words, prepare, validate, schema (Ajv), types (schema readers), expr + checks, export, find, server), `bin/` (CLI), `viewer/` (no build step;
+Layout: `src/` (words, prepare, validate, schema (Ajv), types (schema readers), expr + checks, audit (review log), export, find, server), `bin/` (CLI), `viewer/` (no build step; `actions.js` = per-attribute actions;
 pdf.js is served from `node_modules`), `skills/ai-extractor/SKILL.md`, `schema/`, `test/`.

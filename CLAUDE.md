@@ -53,7 +53,23 @@ Decisions made with the user while planning; keep them unless the user changes t
   `skills/ai-extractor/`, CLI in `bin/`, library API in `src/index.js`. Per-document data lives in the
   consuming project's `./extractions/` (gitignored here). PDFs never go in git.
 - **One review-list item per extraction**; records (e.g. band × deployment) are chips inside it.
-- Viewer is read-only for now (editing may come later; keep data model friendly to it).
+- Viewer doesn't edit extraction data (editing may come later; keep data model friendly to it). Its only write is
+  the human review log (below).
+- **Human review** (done 2026-11-02): people mark attributes correct/incorrect in the viewer. **Review is human-only**
+  (user requirement): no CLI/library command writes verdicts, the skill forbids agents from touching `audit.jsonl`
+  or the events endpoint. Append-only `<slug>/audit.jsonl` events (`src/audit.js`), written only via
+  `POST /api/reviews/<slug>/events` (same-origin JSON, Host must be localhost/IP, `--read-only` disables). Each
+  attribute has a `fingerprint` = sha256 of canonical JSON of {raw attribute, raw field decl, record id/group/label/
+  description, PDF sha256}; a verdict counts only while its fingerprint matches, else state `outdated`.
+  States: `unreviewed · outdated · rejected · confirmed`; latest verdict on the current fingerprint wins
+  (`cleared` = undo). Server re-checks the fingerprint on POST (409 if stale) and stamps `by`
+  (`--reviewer` / `$AI_EXTRACTOR_REVIEWER` / git user.name / OS user). `validate` prints rejected ones for the agent.
+- **Extension points** (user's long-term goal: many projects, more per-attribute actions without clutter, see README
+  Roadmap): new human actions = an entry in `EVENT_TYPES` (`src/audit.js`: `accept` + `fold`) and in `ACTIONS`
+  (`viewer/actions.js`: `items` [name, key, run…], `badge`, `filter`, `tooltip`, `chip`). Actions live in the row's ⋯ menu
+  (`viewer/menu.js`, also `M`), which shows each item's shortcut; bindings and the always-visible shortcut line are
+  generated from the same `items`, so every shortcut is discoverable (user requirement: no hidden shortcuts).
+  Viewer filters are generic dimensions (status + each action's `filter`). Don't add one-off endpoints/files per action.
 - pdf.js 6 removed `PageViewport.convertToViewportRectangle`; use `convertToViewportPoint` on two corners.
 - **Values are typed** (user request, 2026-11-02: string values would need another stochastic pass
   before use in simulations). `extraction.json` declares `fields` once as `{ id, name, description?, unit?, schema }`;

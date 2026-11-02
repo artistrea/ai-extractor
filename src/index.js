@@ -11,3 +11,5 @@ export { DEFS, shapeOf, literalParts, rangeIssues, formatValue, describeType, co
 export { compileField, checkFieldValue, createAjv, loadDefs, formatErrors } from './schema.js';
 export { parse as parseExpr, analyze as analyzeExpr, evaluate as evaluateExpr, render as renderExpr, ExprError, FUNCTIONS } from './expr.js';
 export { compileChecks, runChecks, CHECK_STATUSES } from './checks.js';
+// Human review log: read-only on purpose (verdicts are written only by the viewer server for a person).
+export { readAudit, applyAudit, attributeFingerprint, canonicalJson, REVIEW_STATES, VERDICTS, AUDIT_FILE } from './audit.js';
