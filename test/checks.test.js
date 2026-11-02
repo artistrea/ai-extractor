@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseExpr, analyzeExpr, evaluateExpr, renderExpr, ExprError, buildReview } from '../src/index.js';
+import { parseExpr, analyzeExpr, evaluateExpr, renderExpr, ExprError, buildReview, migrateExtraction } from '../src/index.js';
 
 // ------------------------------------------------------------------ expression language
 
@@ -97,7 +97,7 @@ const ATTRS = () => [
   val('activity', '50'),
   { id: 'range', value: { min: 3, max: 16 }, sources: [{ words: ['p1:2', 'p1:1'], quote: '3 16' }] },
 ];
-const build = (checks, attrs = ATTRS()) => buildReview(wordsDoc, { fields: FIELDS, checks, records: [{ id: 'r', label: 'R', attributes: attrs }] });
+const build = (checks, attrs = ATTRS()) => buildReview(wordsDoc, migrateExtraction({ fields: FIELDS, checks, records: [{ id: 'r', label: 'R', attributes: attrs }] }).extraction);
 
 test('checks: pass, fail, tolerance, when, skipped; failures flag the values used', () => {
   const attrs = ATTRS();

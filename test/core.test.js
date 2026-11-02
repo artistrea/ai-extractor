@@ -8,7 +8,8 @@ import {
   prepare,
   extractWords,
   validateExtraction,
-  buildReview,
+  buildReview as buildV2,
+  migrateExtraction,
   parseRef,
   findText,
   numbersIn,
@@ -25,6 +26,10 @@ import {
   createAjv,
 } from '../src/index.js';
 import { openPdf } from '../src/pdf.js';
+
+// Most fixtures are written per attribute (format 1) and converted, which also exercises the migrator.
+const v2 = (x) => migrateExtraction(x).extraction;
+const buildReview = (words, x, opts) => buildV2(words, v2(x), opts);
 
 let tmp;
 let pdfPath;
@@ -174,7 +179,7 @@ function review(attributes, schemas = {}, units = {}) {
   return { attrs: review.records[0].attributes, errors, summary: review.summary, review };
 }
 
-test('verified: value literally in the cited words, quote matches', () => {
+test('literal: value literally in the cited words, quote matches', () => {
   const { attrs, errors } = review([
     {
       id: 'h',
@@ -188,7 +193,7 @@ test('verified: value literally in the cited words, quote matches', () => {
     },
   ]);
   assert.deepEqual(errors, []);
-  assert.equal(attrs[0].status, 'verified');
+  assert.equal(attrs[0].status, 'literal');
   assert.equal(attrs[0].sources[0].rects.length, 1); // two words on one line → one box
   assert.equal(attrs[0].sources[0].rects[0].page, 1);
 });
@@ -199,7 +204,7 @@ test('each of three identical cells resolves to its own box', () => {
   );
   const lefts = attrs.map((a) => Math.round(a.sources[0].rects[0].r[0]));
   assert.deepEqual(lefts, [250, 350, 450]);
-  assert.ok(attrs.every((a) => a.status === 'verified'));
+  assert.ok(attrs.every((a) => a.status === 'literal'));
 });
 
 test('flagged: quote does not match the cited words (wrong ID or hallucinated text)', () => {
@@ -215,18 +220,19 @@ test('flagged: value not in the cited text and no note', () => {
   assert.match(attrs[0].issues[0], /does not appear/);
 });
 
-test('derived: value computed from cited text, with a note', () => {
+test('interpreted: a value not in the cited text, with a note, is interpreted by default', () => {
   const { attrs } = review([
     { id: 'x', name: 'power (W)', value: 39.8, unit: 'W', note: '46 dBm = 10^(46/10) mW ≈ 39.8 W', sources: [{ words: 'p1:8', quote: '46' }] },
   ]);
-  assert.equal(attrs[0].status, 'derived');
+  assert.equal(attrs[0].status, 'interpreted');
 });
 
-test('derived flag forces review even when the value is literal; requires a note', () => {
+test('interpreted flag (format-1 "derived") forces review even when the value is literal; requires a note', () => {
   let { attrs } = review([{ id: 'x', name: 'nf', value: 5, derived: true, note: 'mapped macro → 5 dB', sources: [{ words: 'p1:13-15', quote: '5 dB (macro)' }] }]);
-  assert.equal(attrs[0].status, 'derived');
+  assert.equal(attrs[0].status, 'interpreted');
   ({ attrs } = review([{ id: 'x', name: 'nf', value: 5, derived: true, sources: [{ words: 'p1:13-15', quote: '5 dB (macro)' }] }]));
   assert.equal(attrs[0].status, 'flagged');
+  assert.match(attrs[0].issues.join(' '), /"interpreted": true requires a "note"/);
 });
 
 test('not_found and broken references', () => {
@@ -243,18 +249,29 @@ test('not_found and broken references', () => {
 });
 
 test('structural errors are reported', () => {
-  const { errors } = buildReview(wordsDoc, {
+  const { errors } = buildV2(wordsDoc, {
+    format: 2,
     fields: [{ id: 'x', name: 'n', schema: { type: 'number' } }],
+    claims: [
+      { id: 'c', field: 'x', value: 1, status: 'literal', sources: [] },
+      { id: 'c', field: 'x', value: 2, sources: [] },
+      { id: 'd', field: 'nope', value: 1, name: 'v1 key' },
+    ],
     records: [
-      { id: 'a', attributes: [{ id: 'x', name: 'n', value: 1, status: 'verified', sources: [] }, { id: 'x', name: 'dup' }] },
-      { id: 'a', label: 'dup record', attributes: [] },
+      { id: 'a', values: { x: 'c' } },
+      { id: 'a', label: 'dup record', values: {} },
+      { id: 'b', label: 'B', values: { x: 'missing-claim' }, attributes: [] },
     ],
   });
   assert.ok(errors.some((e) => /missing "label"/.test(e)));
-  assert.ok(errors.some((e) => /duplicate attribute id/.test(e)));
+  assert.ok(errors.some((e) => /duplicate claim id "c"/.test(e)));
   assert.ok(errors.some((e) => /duplicate record id/.test(e)));
   assert.ok(errors.some((e) => /"status" may only be "not_found"/.test(e)));
-  assert.ok(errors.some((e) => /field "x" is missing/.test(e))); // second record has no "x"
+  assert.ok(errors.some((e) => /field "x" is missing from "values"/.test(e))); // second record has no "x"
+  assert.ok(errors.some((e) => /unknown claim "missing-claim"/.test(e)));
+  assert.ok(errors.some((e) => /"field" "nope" is not declared/.test(e)));
+  assert.ok(errors.some((e) => /unknown key "name"/.test(e)));
+  assert.ok(errors.some((e) => /records\[2\] \("b"\): unknown key "attributes"/.test(e)));
 });
 
 test('validateExtraction writes review.json and detects a swapped PDF', async () => {
@@ -262,11 +279,11 @@ test('validateExtraction writes review.json and detects a swapped PDF', async ()
   const dir = path.join(root, SLUG);
   await fs.writeFile(
     path.join(dir, 'extraction.json'),
-    JSON.stringify({ title: 'Fixture', fields: [{ id: 'a', name: 'h', unit: 'm', schema: { type: 'number' } }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', name: 'h', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] }),
+    JSON.stringify(v2({ title: 'Fixture', fields: [{ id: 'a', name: 'h', unit: 'm', schema: { type: 'number' } }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] })),
   );
   const ok = await validateExtraction({ slug: SLUG, root });
   assert.deepEqual(ok.errors, []);
-  assert.equal(ok.review.summary.verified, 1);
+  assert.equal(ok.review.summary.literal, 1);
   assert.ok(await fs.stat(path.join(dir, 'review.json')));
 
   const original = await fs.readFile(path.join(dir, 'source.pdf'));
@@ -382,7 +399,7 @@ test('typed values are checked literally against the cited text', () => {
   assert.deepEqual(errors, []);
   assert.deepEqual(
     attrs.map((a) => a.status),
-    ['verified', 'verified', 'verified', 'verified', 'verified', 'verified', 'flagged', 'flagged', 'verified', 'verified'],
+    ['literal', 'literal', 'literal', 'literal', 'literal', 'literal', 'flagged', 'flagged', 'literal', 'literal'],
   );
   assert.match(attrs[6].issues[0], /does not appear/); // section 9.9 is not in the text
 });
@@ -458,7 +475,7 @@ test('export: typed JSON values, flattened CSV and a JSON Schema that validates 
   );
   const data = exportData(rv);
   assert.deepEqual(data.records[0].values, { h: 30, rng: { min: 5, max: 30 }, bad: null, na: null, obj: { p: 46 }, loc: 46 });
-  assert.deepEqual(data.records[0].status, { h: 'verified', rng: 'verified', bad: 'flagged', na: 'not_applicable', obj: 'verified', loc: 'verified' });
+  assert.deepEqual(data.records[0].status, { h: 'literal', rng: 'literal', bad: 'flagged', na: 'not_applicable', obj: 'literal', loc: 'literal' });
   const [head, row] = exportCsv(rv).trim().split('\n');
   assert.equal(head, 'record,group,label,h [m],rng.min [dB],rng.max [dB],rng.minExclusive,rng.maxExclusive,bad,na,obj.p [dBm],loc');
   assert.equal(row, 'r,,R,30,5,30,false,false,,,46,46');

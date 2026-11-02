@@ -47,26 +47,28 @@ import { formatValue as formatTyped, describeType } from '/lib/types.js';
 export { describeType };
 
 /** Statuses in display order. */
-export const STATUSES = ['verified', 'derived', 'flagged', 'not_found', 'not_applicable'];
+export const STATUSES = ['literal', 'interpreted', 'computed', 'flagged', 'not_found', 'not_applicable'];
 
 /** Display text for an attribute's typed value (attr.spec = its field declaration). */
 export function formatValue(attr) {
-  if (attr.status === 'not_applicable') return 'n/a';
+  if (attr.status === 'not_applicable') return 'not applicable';
   if (attr.value === null || attr.value === undefined) return '—';
   return formatTyped(attr.spec, attr.value);
 }
 
 export const STATUS_LABEL = {
-  verified: 'verified',
-  derived: 'derived',
+  literal: 'literal',
+  interpreted: 'interpreted',
+  computed: 'computed',
   flagged: 'flagged',
   not_found: 'not found',
-  not_applicable: 'n/a',
+  not_applicable: 'not applicable',
 };
 
 export const STATUS_HELP = {
-  verified: 'Value appears literally in the cited text and every citation matches the PDF.',
-  derived: 'Citations match the PDF, but the value was derived (see note) — check the logic.',
+  literal: 'Value appears literally in the cited text and every citation matches the PDF.',
+  interpreted: 'Citations match the PDF, but getting the value took judgement (see note): a choice, mapping or rewording — check it.',
+  computed: 'Citations match the PDF; the value was calculated from them (see note for the formula) — check the arithmetic.',
   flagged: 'A citation is broken, the value has the wrong type, or it is not in the cited text — needs attention.',
   not_found: 'The extractor reports this value is not in the document.',
   not_applicable: 'Does not apply to this record (e.g. the document says "n.a.").',

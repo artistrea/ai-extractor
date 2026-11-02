@@ -1,10 +1,12 @@
+// Human review: claim verdicts ("the value is right"), use verdicts ("it applies to this record"),
+// fingerprints, folding, and the viewer server's event endpoint.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fixturePdf } from './fixtures/make-pdf.js';
-import { prepare, startServer, buildReview, validateExtraction, applyAudit, canonicalJson, AUDIT_FILE } from '../src/index.js';
+import { prepare, startServer, buildReview, validateExtraction, applyAudit, canonicalJson, combineStates, AUDIT_FILE } from '../src/index.js';
 
 let tmp;
 let root;
@@ -14,25 +16,36 @@ let base;
 let roServer;
 let roBase;
 
-const extraction = (value = 30, extra = {}) => ({
-  title: 'Demo',
-  fields: [
-    { id: 'a', name: 'Height', unit: 'm', schema: { type: 'number', minimum: 0 } },
-    { id: 'b', name: 'Power', schema: { type: 'number' } },
-  ],
-  records: [
-    {
-      id: 'r',
-      label: 'R',
-      attributes: [
-        { id: 'a', value, sources: [{ words: 'p1:4-5', quote: '30 m' }], ...extra },
-        { id: 'b', value: 46, sources: [{ words: 'p1:8', quote: '46' }] },
-      ],
-    },
-  ],
-});
+// Fixture page 1 words: 0 Deployment 1 table 2 Antenna 3 height 4 30 5 m 6 Output 7 power 8 46 9 46 10 46 …
+// Records r1 and r2 share the height claim; each has its own power cell.
+const extraction = (patch) => {
+  const d = {
+    format: 2,
+    title: 'Demo',
+    fields: [
+      { id: 'a', name: 'Height', unit: 'm', schema: { type: 'number', minimum: 0 } },
+      { id: 'b', name: 'Power', schema: { type: 'number' } },
+    ],
+    contexts: [
+      { id: 'row.h', kind: 'row', words: 'p1:2-3', quote: 'Antenna height' },
+      { id: 'row.p', kind: 'row', words: 'p1:6-7', quote: 'Output power' },
+    ],
+    claims: [
+      { id: 'h', field: 'a', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }, { context: 'row.h' }] },
+      { id: 'p1', field: 'b', value: 46, sources: [{ words: 'p1:8', quote: '46' }, { context: 'row.p' }] },
+      { id: 'p2', field: 'b', value: 46, sources: [{ words: 'p1:9', quote: '46' }, { context: 'row.p' }] },
+    ],
+    records: [
+      { id: 'r1', label: 'R1', values: { a: 'h', b: 'p1' } },
+      { id: 'r2', label: 'R2', values: { a: 'h', b: 'p2' } },
+    ],
+  };
+  patch?.(d);
+  return d;
+};
 const writeExtraction = (data) => fs.writeFile(path.join(root, 'demo', 'extraction.json'), JSON.stringify(data));
-const attrOf = (review, id) => review.records[0].attributes.find((a) => a.id === id);
+const attrOf = (review, record, id) => review.records.find((r) => r.id === record).attributes.find((a) => a.id === id);
+const claimOf = (review, id) => review.claims.find((c) => c.id === id);
 
 before(async () => {
   tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-extractor-audit-'));
@@ -59,7 +72,14 @@ const post = (body, { url = base, headers = {} } = {}) =>
     body: typeof body === 'string' ? body : JSON.stringify(body),
   });
 const current = async () => (await validateExtraction({ slug: 'demo', root, write: false })).review;
-const verdict = (attr, v, extra = {}) => ({ type: 'verdict', target: { record: 'r', attribute: attr.id }, fingerprint: attr.fingerprint, verdict: v, ...extra });
+const onClaim = (review, id, v, extra = {}) => ({ type: 'verdict', target: { claim: id }, fingerprint: claimOf(review, id).fingerprint, verdict: v, ...extra });
+const onUse = (review, record, field, v, extra = {}) => ({
+  type: 'verdict',
+  target: { use: { record, field } },
+  fingerprint: attrOf(review, record, field).fingerprints.use,
+  verdict: v,
+  ...extra,
+});
 
 // ------------------------------------------------------------------ fingerprints
 
@@ -68,55 +88,143 @@ test('canonical JSON ignores key order', () => {
   assert.notEqual(canonicalJson({ a: 1 }), canonicalJson({ a: '1' }));
 });
 
-test('fingerprint changes with the attribute, its field or its record, not with other attributes', () => {
-  const fp = (data) => {
-    const { review } = buildReview(wordsDoc, data);
-    return { a: attrOf(review, 'a').fingerprint, b: attrOf(review, 'b').fingerprint };
+test('claim fingerprints follow what was read; use fingerprints follow which record takes which cell', () => {
+  const fps = (patch) => {
+    const { review, errors } = buildReview(wordsDoc, extraction(patch));
+    assert.deepEqual(errors, []);
+    const out = { claims: Object.fromEntries(review.claims.map((c) => [c.id, c.fingerprint])) };
+    for (const r of review.records) for (const a of r.attributes) out[`${r.id}.${a.id}`] = a.fingerprints.use;
+    return out;
   };
-  const base = fp(extraction());
-  assert.match(base.a, /^[0-9a-f]{64}$/);
-  assert.deepEqual(fp(extraction()), base, 'deterministic');
+  const base = fps();
+  assert.match(base.claims.h, /^[0-9a-f]{64}$/);
+  assert.deepEqual(fps(), base, 'deterministic');
+  {
+    const { review } = buildReview(wordsDoc, extraction());
+    assert.equal(attrOf(review, 'r1', 'a').fingerprints.claim, attrOf(review, 'r2', 'a').fingerprints.claim, 'one claim, one fingerprint');
+  }
 
-  const changedValue = fp(extraction(31));
-  assert.notEqual(changedValue.a, base.a);
-  assert.equal(changedValue.b, base.b, 'other attributes keep their verdicts');
+  // Fixing how a value was read reopens the claim, not the records that use it.
+  const note = fps((d) => void (d.claims[0].note = 'checked the header'));
+  assert.notEqual(note.claims.h, base.claims.h);
+  assert.equal(note['r1.a'], base['r1.a']);
+  assert.equal(note['r2.a'], base['r2.a']);
+  assert.equal(note.claims.p1, base.claims.p1, 'other claims keep their verdicts');
 
-  assert.notEqual(fp(extraction(30, { note: 'picked the first column' })).a, base.a);
-  const quote = extraction();
-  quote.records[0].attributes[0].sources[0].quote = '30  m';
-  assert.notEqual(fp(quote).a, base.a, 'any edit to the sources counts');
+  // A field's declaration is part of what was read; the use only names the field.
+  const unit = fps((d) => void (d.fields[0].unit = 'km'));
+  assert.notEqual(unit.claims.h, base.claims.h);
+  assert.equal(unit['r1.a'], base['r1.a']);
 
-  const unit = extraction();
-  unit.fields[0].unit = 'km';
-  assert.notEqual(fp(unit).a, base.a);
-  assert.equal(fp(unit).b, base.b);
+  // Pointing a record at another cell reopens that use only.
+  const repoint = fps((d) => void (d.records[1].values.b = 'p1'));
+  assert.notEqual(repoint['r2.b'], base['r2.b']);
+  assert.equal(repoint['r1.b'], base['r1.b']);
+  assert.equal(repoint.claims.p1, base.claims.p1);
 
-  const label = extraction();
-  label.records[0].label = 'Other scenario';
-  assert.notEqual(fp(label).a, base.a);
+  // A new record using a confirmed claim adds a use; nothing else changes.
+  const added = fps((d) => d.records.push({ id: 'r3', label: 'R3', values: { a: 'h', b: 'p1' } }));
+  assert.equal(added.claims.h, base.claims.h);
+  assert.equal(added['r1.a'], base['r1.a']);
+  assert.ok(added['r3.a']);
 
-  const reordered = extraction();
-  reordered.records[0].attributes[0] = { sources: [{ quote: '30 m', words: 'p1:4-5' }], value: 30, id: 'a' };
-  assert.equal(fp(reordered).a, base.a, 'key order is irrelevant');
+  // The record's identity is part of each use.
+  const label = fps((d) => void (d.records[0].label = 'Other scenario'));
+  assert.notEqual(label['r1.a'], base['r1.a']);
+  assert.equal(label['r2.a'], base['r2.a']);
+  assert.equal(label.claims.h, base.claims.h);
+
+  // A cited context's text belongs to the claim; its position also to the use.
+  const ctxLabel = fps((d) => void (d.contexts[0].label = 'row header'));
+  assert.notEqual(ctxLabel.claims.h, base.claims.h);
+  assert.equal(ctxLabel['r1.a'], base['r1.a']);
+  const ctxMoved = fps((d) => Object.assign(d.contexts[0], { words: 'p1:2', quote: 'Antenna' }));
+  assert.notEqual(ctxMoved.claims.h, base.claims.h);
+  assert.notEqual(ctxMoved['r1.a'], base['r1.a']);
+
+  // Renaming a claim keeps both fingerprints (verdicts are matched by fingerprint).
+  const renamed = fps((d) => {
+    d.claims[0].id = 'height';
+    d.records.forEach((r) => (r.values.a = 'height'));
+  });
+  assert.equal(renamed.claims.height, base.claims.h);
+  assert.equal(renamed['r1.a'], base['r1.a']);
+
+  const reordered = fps((d) => (d.claims[0] = { sources: d.claims[0].sources, value: 30, field: 'a', id: 'h' }));
+  assert.deepEqual(reordered, base, 'key order is irrelevant');
+});
+
+test('divergent readings of the same words: which reading a record takes is part of its use', () => {
+  const both = (patch) =>
+    extraction((d) => {
+      d.claims[0].note = 'reading 1';
+      d.claims.push({ id: 'h-alt', field: 'a', value: 50, note: 'reading 2', sources: [{ words: 'p1:4-5', quote: '30 m' }, { context: 'row.h' }] });
+      patch?.(d);
+    });
+  const use = (d) => attrOf(buildReview(wordsDoc, d).review, 'r2', 'a').fingerprints.use;
+  assert.notEqual(use(both((d) => void (d.records[1].values.a = 'h-alt'))), use(both()));
 });
 
 // ------------------------------------------------------------------ folding
 
-test('the latest verdict on the current fingerprint decides; older fingerprints make it outdated', () => {
+test('claim and use states fold independently; an attribute shows the worse of the two', () => {
   const { review } = buildReview(wordsDoc, extraction());
-  const a = attrOf(review, 'a');
-  const ev = (verdict, fingerprint = a.fingerprint, attribute = 'a') => ({ type: 'verdict', target: { record: 'r', attribute }, fingerprint, verdict, by: 'X', at: 't' });
+  const ev = (e) => ({ ...e, by: 'X', at: 't' });
+  const c = (v, fp) => ev({ ...onClaim(review, 'h', v), ...(fp ? { fingerprint: fp } : {}) });
+  const u = (record, v, fp) => ev({ ...onUse(review, record, 'a', v), ...(fp ? { fingerprint: fp } : {}) });
+  const fold = (events) => applyAudit(structuredClone(review), events);
 
-  assert.equal(attrOf(applyAudit(review, []), 'a').review.state, 'unreviewed');
-  assert.equal(attrOf(applyAudit(review, [ev('correct')]), 'a').review.state, 'confirmed');
-  assert.equal(attrOf(applyAudit(review, [ev('correct'), ev('incorrect')]), 'a').review.state, 'rejected');
-  assert.equal(attrOf(applyAudit(review, [ev('correct'), ev('cleared')]), 'a').review.state, 'unreviewed');
-  assert.equal(attrOf(applyAudit(review, [ev('correct', 'old')]), 'a').review.state, 'outdated');
-  assert.equal(attrOf(applyAudit(review, [ev('correct', 'old'), ev('correct')]), 'a').review.state, 'confirmed');
+  let r = fold([]);
+  assert.equal(attrOf(r, 'r1', 'a').review.state, 'unreviewed');
+  assert.equal(claimOf(r, 'h').review.state, 'unreviewed');
 
-  applyAudit(review, [ev('correct'), ev('correct', a.fingerprint, 'gone'), { type: 'from-the-future' }]);
-  assert.deepEqual(review.summary.review, { unreviewed: 1, outdated: 0, rejected: 0, confirmed: 1 });
-  assert.deepEqual(review.audit, { events: 3, orphaned: 1, unknown: 1 });
+  r = fold([c('correct')]);
+  assert.equal(claimOf(r, 'h').review.state, 'confirmed');
+  assert.equal(attrOf(r, 'r1', 'a').review.claim.state, 'confirmed', 'shared: confirmed for every record');
+  assert.equal(attrOf(r, 'r2', 'a').review.claim.state, 'confirmed');
+  assert.equal(attrOf(r, 'r1', 'a').review.state, 'unreviewed', 'the use still needs review');
+
+  r = fold([c('correct'), u('r1', 'correct')]);
+  assert.equal(attrOf(r, 'r1', 'a').review.state, 'confirmed');
+  assert.equal(attrOf(r, 'r2', 'a').review.state, 'unreviewed');
+
+  r = fold([c('correct'), u('r1', 'correct'), u('r2', 'incorrect')]);
+  assert.equal(attrOf(r, 'r2', 'a').review.state, 'rejected', 'right value, wrong record');
+  assert.equal(attrOf(r, 'r1', 'a').review.state, 'confirmed');
+
+  r = fold([c('correct'), u('r1', 'correct'), c('incorrect')]);
+  assert.equal(attrOf(r, 'r1', 'a').review.state, 'rejected', 'latest verdict on the claim wins');
+  r = fold([c('correct'), c('cleared'), u('r1', 'correct')]);
+  assert.equal(attrOf(r, 'r1', 'a').review.state, 'unreviewed');
+
+  r = fold([c('correct', 'old'), u('r1', 'correct')]);
+  assert.equal(claimOf(r, 'h').review.state, 'outdated');
+  assert.equal(attrOf(r, 'r1', 'a').review.state, 'outdated');
+
+  // Verdicts follow the fingerprint, not the target id: an event on a renamed claim still counts.
+  r = fold([{ ...c('correct'), target: { claim: 'old-name' } }]);
+  assert.equal(claimOf(r, 'h').review.state, 'confirmed');
+
+  r = fold([c('correct'), u('r1', 'correct'), u('r2', 'correct'), { type: 'from-the-future' }, { ...c('correct'), fingerprint: 'gone', target: { claim: 'gone' } }]);
+  assert.deepEqual(r.summary.review.claims, { unreviewed: 2, outdated: 0, rejected: 0, confirmed: 1 });
+  assert.deepEqual(r.summary.review.uses, { unreviewed: 2, outdated: 0, rejected: 0, confirmed: 2 });
+  assert.equal(r.summary.review.confirmed, 2);
+  assert.deepEqual(r.audit, { events: 5, orphaned: 1, unknown: 1 });
+
+  assert.equal(combineStates('confirmed', 'unreviewed'), 'unreviewed');
+  assert.equal(combineStates('outdated', 'rejected'), 'rejected');
+  assert.equal(combineStates('outdated', 'unreviewed'), 'outdated');
+});
+
+test('verdicts from before shared claims show as history on the use, without counting', () => {
+  const { review } = buildReview(wordsDoc, extraction());
+  const old = { type: 'verdict', target: { record: 'r1', attribute: 'a' }, fingerprint: 'v1-fp', verdict: 'correct', by: 'X', at: 't' };
+  applyAudit(review, [old]);
+  const a = attrOf(review, 'r1', 'a');
+  assert.equal(a.review.state, 'unreviewed');
+  assert.equal(a.review.use.state, 'unreviewed');
+  assert.deepEqual(a.review.use.history, [{ verdict: 'correct', by: 'X', at: 't', comment: null, current: false, legacy: true }]);
+  assert.equal(review.audit.orphaned, 0);
 });
 
 // ------------------------------------------------------------------ server (human actions)
@@ -126,45 +234,64 @@ test('reports who is reviewing', async () => {
   assert.equal((await (await fetch(new URL('/api/session', roBase))).json()).readOnly, true);
 });
 
-test('a verdict is appended to the log, and an edit by the agent invalidates it', async () => {
+test('"correct" in the record view = a batch (claim + use); fixing the value reopens the claim only', async () => {
   await writeExtraction(extraction());
-  let a = attrOf(await current(), 'a');
-  const res = await post(verdict(a, 'incorrect', { comment: '  wrong column ' }));
+  let review = await current();
+  const res = await post({ events: [onClaim(review, 'h', 'correct'), onUse(review, 'r1', 'a', 'correct')] });
   assert.equal(res.status, 200);
   const body = await res.json();
-  assert.equal(body.event.by, 'Tester', 'the server stamps the reviewer');
-  assert.equal(body.event.comment, 'wrong column');
-  assert.equal(body.states.find((x) => x.attribute === 'a').review.state, 'rejected');
-  assert.equal(body.summary.review.rejected, 1);
+  assert.equal(body.events.length, 2);
+  assert.ok(body.events.every((e) => e.by === 'Tester'), 'the server stamps the reviewer');
+  assert.equal(body.states.find((x) => x.record === 'r1' && x.attribute === 'a').review.state, 'confirmed');
+  assert.equal(body.states.find((x) => x.record === 'r2' && x.attribute === 'a').review.claim.state, 'confirmed');
+  assert.equal(body.claims.find((c) => c.id === 'h').review.state, 'confirmed');
+  assert.equal(body.summary.review.confirmed, 1);
 
   const lines = (await fs.readFile(path.join(root, 'demo', AUDIT_FILE), 'utf8')).trim().split('\n');
-  assert.equal(JSON.parse(lines.at(-1)).verdict, 'incorrect');
+  assert.deepEqual(lines.slice(-2).map((l) => JSON.parse(l).target), [{ claim: 'h' }, { use: { record: 'r1', field: 'a' } }]);
 
-  // The agent fixes the value: the verdict no longer applies.
-  await writeExtraction(extraction(30, { note: 'checked the column header again' }));
-  let review = await current();
-  assert.equal(attrOf(review, 'a').review.state, 'outdated');
+  // A reviewer rejects the use in r2 with a comment.
+  assert.equal((await post(onUse(review, 'r2', 'a', 'incorrect', { comment: '  other column ' }))).status, 200);
+  review = await current();
+  assert.equal(attrOf(review, 'r2', 'a').review.use.latest.comment, 'other column');
+  assert.equal(attrOf(review, 'r2', 'a').review.state, 'rejected');
+
+  // The agent fixes how the value is read: the claim needs review again, r1's use stays confirmed.
+  const stale = review;
+  await writeExtraction(extraction((d) => void (d.claims[0].note = 'checked the header again')));
+  review = await current();
+  assert.equal(claimOf(review, 'h').review.state, 'outdated');
+  assert.equal(attrOf(review, 'r1', 'a').review.use.state, 'confirmed');
+  assert.equal(attrOf(review, 'r1', 'a').review.state, 'outdated');
 
   // A stale page can't confirm the new version.
-  assert.equal((await post(verdict(a, 'correct'))).status, 409);
-
-  a = attrOf(review, 'a');
-  assert.equal((await post(verdict(a, 'correct'))).status, 200);
+  assert.equal((await post(onClaim(stale, 'h', 'correct'))).status, 409);
+  assert.equal((await post(onClaim(review, 'h', 'correct'))).status, 200);
   review = await current();
-  assert.equal(attrOf(review, 'a').review.state, 'confirmed');
-  assert.equal(attrOf(review, 'a').review.history.length, 2);
+  assert.equal(attrOf(review, 'r1', 'a').review.state, 'confirmed');
+  assert.equal(claimOf(review, 'h').review.history.length, 2);
 });
 
-test('refuses bad, cross-origin and read-only writes', async () => {
-  const a = attrOf(await current(), 'a');
-  assert.equal((await post({ ...verdict(a, 'maybe') })).status, 400);
+test('refuses bad, cross-origin and read-only writes; a batch is all-or-nothing', async () => {
+  const review = await current();
+  const ok = onClaim(review, 'p1', 'correct');
+  assert.equal((await post({ ...ok, verdict: 'maybe' })).status, 400);
   assert.equal((await post({ type: 'nope' })).status, 400);
-  assert.equal((await post({ ...verdict(a, 'correct'), target: { record: 'r', attribute: 'zz' } })).status, 404);
+  assert.equal((await post({ ...ok, target: { claim: 'zz' } })).status, 404);
+  assert.equal((await post({ ...ok, target: { use: { record: 'r1', field: 'zz' } } })).status, 404);
+  assert.equal((await post({ ...ok, target: { record: 'r1', attribute: 'b' } })).status, 400, 'old target format');
+  assert.equal((await post({ events: [] })).status, 400);
+
+  const file = path.join(root, 'demo', AUDIT_FILE);
+  const before = await fs.readFile(file, 'utf8');
+  assert.equal((await post({ events: [ok, { ...ok, fingerprint: 'stale' }] })).status, 409);
+  assert.equal(await fs.readFile(file, 'utf8'), before, 'nothing written');
+
   assert.equal((await post('{oops')).status, 400);
-  assert.equal((await post(verdict(a, 'correct'), { headers: { 'content-type': 'text/plain' } })).status, 415);
-  assert.equal((await post(verdict(a, 'correct'), { headers: { origin: 'http://evil.example' } })).status, 403);
-  assert.equal((await post(verdict(a, 'correct'), { headers: { host: 'evil.example:4317', origin: 'http://evil.example:4317' } })).status, 403);
-  assert.equal((await post(verdict(a, 'correct'), { url: roBase })).status, 403);
+  assert.equal((await post(ok, { headers: { 'content-type': 'text/plain' } })).status, 415);
+  assert.equal((await post(ok, { headers: { origin: 'http://evil.example' } })).status, 403);
+  assert.equal((await post(ok, { headers: { host: 'evil.example:4317', origin: 'http://evil.example:4317' } })).status, 403);
+  assert.equal((await post(ok, { url: roBase })).status, 403);
   const put = await fetch(new URL('/api/reviews/demo', base), { method: 'PUT' });
   assert.equal(put.status, 405);
 });

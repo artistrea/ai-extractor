@@ -1,4 +1,5 @@
-// Router: #/ → list of reviews, #/r/<slug>[/<record>[/<attr>]] → review screen.
+// Router: #/ → list of reviews; review screen: #/r/<slug> (last used view, by source unless you switched),
+// #/r/<slug>/<record>[/<field>] (by record), #/s/<slug>[/<claim>] (by source).
 
 import { h, clear, getJson, STATUSES, STATUS_LABEL } from './dom.js';
 import { renderReview } from './review.js';
@@ -20,6 +21,9 @@ async function route() {
     if (parts[0] === 'r' && parts[1]) {
       document.body.classList.add('mode-review');
       cleanup = await renderReview(app, { slug: parts[1], recordId: parts[2], attrId: parts[3] }, ui);
+    } else if (parts[0] === 's' && parts[1]) {
+      document.body.classList.add('mode-review');
+      cleanup = await renderReview(app, { slug: parts[1], view: 'source', claimId: parts[2] }, ui);
     } else {
       document.body.classList.remove('mode-review');
       await renderList();

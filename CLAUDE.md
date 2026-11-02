@@ -47,8 +47,14 @@ Decisions made with the user while planning; keep them unless the user changes t
   `words.json` in PDF user space; the viewer converts them with pdf.js' viewport (handles /Rotate) and places
   markers in % of the page so zoom is free.
 - **The AI's `quote` is a check, not an anchor.** `validate` compares it with the cited words and checks the
-  value appears in the value-source text; otherwise a `note` is required (status `derived`). `derived: true`
-  forces human review for interpretive steps.
+  value appears in the value-source text; otherwise a `note` is required. **Statuses** (user decision,
+  2026-11-02): `literal` · `interpreted` · `computed` · `flagged` · `not_found` · `not_applicable` (shown as
+  "not applicable", never "n/a"). A value not in the text + note → `interpreted` by default (rewordings like
+  "Single sector" → 1 can't be told apart from computations); `"computed": true` must be declared (formula /
+  unit conversion); `"interpreted": true` forces review of a literal value; at most one flag, both need a note.
+  The flag was called `derived` until 2026-11-02: format 2 rejects it, `migrate` renames it, and the claim
+  fingerprint hashes `interpreted` under the old key so verdicts survived. `not_applicable` = the document says
+  so (cite it); an inference is `not_found` + note (skill rule only, not enforced by the validator).
 - **Repo is a reusable skill/library**: Claude Code plugin manifest in `.claude-plugin/`, skill in
   `skills/ai-extractor/`, CLI in `bin/`, library API in `src/index.js`. Per-document data lives in the
   consuming project's `./extractions/` (gitignored here). PDFs never go in git.
@@ -58,18 +64,31 @@ Decisions made with the user while planning; keep them unless the user changes t
 - **Human review** (done 2026-11-02): people mark attributes correct/incorrect in the viewer. **Review is human-only**
   (user requirement): no CLI/library command writes verdicts, the skill forbids agents from touching `audit.jsonl`
   or the events endpoint. Append-only `<slug>/audit.jsonl` events (`src/audit.js`), written only via
-  `POST /api/reviews/<slug>/events` (same-origin JSON, Host must be localhost/IP, `--read-only` disables). Each
-  attribute has a `fingerprint` = sha256 of canonical JSON of {raw attribute, raw field decl, record id/group/label/
-  description, PDF sha256}; a verdict counts only while its fingerprint matches, else state `outdated`.
-  States: `unreviewed · outdated · rejected · confirmed`; latest verdict on the current fingerprint wins
-  (`cleared` = undo). Server re-checks the fingerprint on POST (409 if stale) and stamps `by`
-  (`--reviewer` / `$AI_EXTRACTOR_REVIEWER` / git user.name / OS user). `validate` prints rejected ones for the agent.
+  `POST /api/reviews/<slug>/events` (same-origin JSON, Host must be localhost/IP, `--read-only` disables; body = one
+  event or `{ events: [...] }`, all-or-nothing). **Two verdict targets** (phase 2 of the shared-claims plan, done
+  2026-11-02): `{ claim }` (value read right; fingerprint = claim without id + cited contexts + field decl + PDF,
+  *not* its users) and `{ use: { record, field } }` (record takes that claim; fingerprint = record identity incl.
+  sources + field id + value/context *word positions*, + the reading when claims diverge). Matched by fingerprint
+  (renames keep verdicts). Attribute state = worse of claim and use (`combineStates`). v1 events
+  (`{ record, attribute }`) = legacy history only. States: `unreviewed · outdated · rejected · confirmed`; latest
+  verdict on the current fingerprint wins (`cleared` = undo). Server re-checks fingerprints (409 if stale) and stamps
+  `by` (`--reviewer` / `$AI_EXTRACTOR_REVIEWER` / git user.name / OS user). `validate` prints rejected claims/uses.
+  Record view: `y` = claim + use correct (skips confirmed parts), `n` = value incorrect (all records), `r` = wrong for
+  this record. User asked to keep the UI uncluttered: one combined badge per row; the tooltip splits value/record
+  only when they differ.
+- **Viewer views** (phase 3 done 2026-11-02): *by source* (default; claims in page order, selected claim lists its
+  records with ✓/✗; keys `y` value correct, `n` value incorrect, `a` correct for every record) and *by record*.
+  User asked for easy switching: toolbar tabs + `V`, selection follows (`switchView` in `viewer/review.js`), URL
+  `#/s/<slug>/<claim>` / `#/r/<slug>/<record>/<field>`, last view in localStorage. Both views share markers/arrows/
+  menu via `items(state)` / `itemById` (rows keyed by claim id or field id). Actions declare `claimItems`,
+  `claimBadge`, `claimFilter`, `claimTooltip`, `useControls` next to the record-view ones; `MENU_ITEMS` is per view.
 - **Extension points** (user's long-term goal: many projects, more per-attribute actions without clutter, see README
   Roadmap): new human actions = an entry in `EVENT_TYPES` (`src/audit.js`: `accept` + `fold`) and in `ACTIONS`
   (`viewer/actions.js`: `items` [name, key, run…], `badge`, `filter`, `tooltip`, `chip`). Actions live in the row's ⋯ menu
   (`viewer/menu.js`, also `M`), which shows each item's shortcut; bindings and the always-visible shortcut line are
   generated from the same `items`, so every shortcut is discoverable (user requirement: no hidden shortcuts).
-  Viewer filters are generic dimensions (status + each action's `filter`). Don't add one-off endpoints/files per action.
+  Viewer filters are generic dimensions per view (status, + `used by` in the source view, + each action's `filter` /
+  `claimFilter`). Don't add one-off endpoints/files per action.
 - pdf.js 6 removed `PageViewport.convertToViewportRectangle`; use `convertToViewportPoint` on two corners.
 - **Values are typed** (user request, 2026-11-02: string values would need another stochastic pass
   before use in simulations). `extraction.json` declares `fields` once as `{ id, name, description?, unit?, schema }`;
@@ -89,6 +108,17 @@ Decisions made with the user while planning; keep them unless the user changes t
   results in `record.checks`, definitions in `review.checks`, counts in `summary.checks`. Viewer: Checks section,
   hover highlights the fields involved and shows check sources. Per-record only: no cross-record checks and no
   shared check library yet. The pydantic export of checks is not done (ask the user first).
+- **Shared claims, format 2** (done 2026-11-02; by-table view dropped by the user, plan `docs/plans/2026-11-02-shared-claims.md`):
+  `extraction.json` = `format: 2`, `contexts` (cited labels, `kind` table/row/column, `in` parent) + `claims`
+  (one value for one field; value words inline, contexts as `{ context: id }`) + `records` (`values`: field →
+  claim, optional context-only `sources`). Same field + value words + value in two claims = error (must share), even
+  if notes differ (user decision 2026-11-02: per-record caveats go in the one claim's note); different values from
+  the same words = allowed, each needs a note. `divergentWith` stays internal (use fingerprint `reading`); the
+  viewer/CLI no longer show "read differently" (user: it marked no real conflict). Statuses are per claim;
+  a failing check flags the claim (in every record sharing it). `review.json` v4 keeps full per-record
+  `attributes` (with `claim`, `sharedWith`, `fingerprints: { claim, use }`) plus top-level `contexts`/`claims`. Format 1 is rejected; `ai-extractor migrate`
+  (`src/migrate.js`, pure) converts it. No
+  automatic "suspicious link" hints (user rejected them: they only re-check the agent's own labels).
 - **Never fix validation errors by removing or weakening sanity checks** (checks, tolerances, `when` guards,
   schema bounds) unless a human explicitly says so. This rule is also in the skill (user request, 2026-11-02).
 - The M.2292 test extraction is regenerated by `extractions/itu-r-m2292-imt-bs-non-aas/build-extraction.mjs`

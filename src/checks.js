@@ -184,7 +184,7 @@ export function runChecks(attributes, checks) {
       if (!a) return `${field} is missing from the record`;
       if (a.status === 'flagged') return `${field} is flagged`;
       if (typeof valueAtPath(a.value, path) !== 'number') {
-        return `${name} is ${a.status === 'not_applicable' ? 'n/a' : a.status === 'not_found' ? 'not found' : 'null'}`;
+        return `${name} is ${a.status === 'not_applicable' ? 'not applicable' : a.status === 'not_found' ? 'not found' : 'null'}`;
       }
     }
     return null;

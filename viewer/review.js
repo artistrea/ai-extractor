@@ -1,5 +1,11 @@
 // The review screen: PDF with source markers on the left, extracted data on the right,
-// arrows from every on-screen source marker to the attribute it supports.
+// arrows from every on-screen source marker to the row it supports.
+//
+// Two views of the same data, switched with the toolbar tabs or `V` (the selection follows):
+//   by source (default): one row per claim, in page order; the selected claim lists the records using it
+//   by record:           one record's values (a row per field)
+// Both views share the PDF pane, markers, arrows, tooltip, menu and keyboard handling: they only differ in
+// which rows they show (`items(state)`), keyed by `id` (claim id, or field id within the record).
 
 import { h, clear, getJson, formatValue, describeType, STATUSES, STATUS_LABEL, STATUS_HELP } from './dom.js';
 import { PdfView } from './pdfview.js';
@@ -8,17 +14,30 @@ import { ActionMenu } from './menu.js';
 
 const PALETTE = ['#d9480f', '#1971c2', '#2f9e44', '#9c36b5', '#e8590c', '#0c8599', '#c2255c', '#5c940d', '#6741d9', '#a61e4d'];
 
-export async function renderReview(app, { slug, recordId, attrId }, ui) {
+const VIEW_KEY = 'ai-extractor.view';
+const VIEWS = [
+  { id: 'source', label: 'By source', help: 'One row per value as read from the PDF, in page order. Review each value once, and which records use it.' },
+  { id: 'record', label: 'By record', help: 'One record at a time, a row per field.' },
+];
+
+export async function renderReview(app, { slug, view: requestedView, recordId, attrId, claimId }, ui) {
   const [review, session] = await Promise.all([
     getJson(`/api/reviews/${encodeURIComponent(slug)}`),
     getJson('/api/session').catch(() => ({ reviewer: null, readOnly: true })),
   ]);
   document.title = `${review.title} — ai-extractor`;
   const fieldSpecs = new Map((review.fields ?? []).map((f) => [f.id, f]));
+  const claimById = new Map((review.claims ?? []).map((c) => [c.id, c]));
+  for (const c of claimById.values()) {
+    c.spec = fieldSpecs.get(c.field) ?? null;
+    c.uses = [];
+    c.isClaim = true;
+  }
   for (const r of review.records) {
     for (const a of r.attributes) {
       a.spec = fieldSpecs.get(a.id) ?? null;
       a.recordId = r.id;
+      claimById.get(a.claim)?.uses.push(a);
     }
   }
   ui.crumb.replaceChildren(h('span.crumb-sep', {}, '/'), h('span.crumb-title', { title: review.title }, review.title));
@@ -30,23 +49,37 @@ export async function renderReview(app, { slug, recordId, attrId }, ui) {
   clear(app).append(layout);
 
   const view = new PdfView(pdfPane);
+  const mode = requestedView ?? (recordId ? 'record' : localStorage.getItem(VIEW_KEY) === 'record' ? 'record' : 'source');
   const state = {
     review,
     view,
+    mode: claimById.size ? mode : 'record',
     record: review.records.find((r) => r.id === recordId) ?? review.records[0] ?? null,
-    selected: null, // attribute id
+    claimList: sortByPosition([...claimById.values()]),
+    claimById,
+    recordById: new Map(review.records.map((r) => [r.id, r])),
+    selected: null, // row id: attribute (field) id in the record view, claim id in the source view
     hovered: [], // attribute ids under the pointer (several when attributes share a source)
     hoveredCheck: null, // check id under the pointer (its sources are drawn as context markers)
     checkDefs: new Map((review.checks ?? []).map((c) => [c.id, c])),
     checkMarkers: new Map(), // check id -> marker elements of its sources
     spots: new Map(), // "role|page|x1,y1,x2,y2" -> attribute ids citing exactly that box
-    filters: new Map(FILTERS.map((d) => [d.id, new Set(d.values)])), // dimension id -> values shown
-    markers: new Map(), // attrId -> marker elements
-    rows: new Map(), // attrId -> row element
+    filters: Object.fromEntries(Object.entries(FILTERS).map(([m, dims]) => [m, new Map(dims.map((d) => [d.id, new Set(d.values)]))])), // view -> dimension -> values shown
+    markers: new Map(), // row id -> marker elements
+    rows: new Map(), // row id -> row element
   };
 
-  // Toolbar: who is reviewing, zoom, exports
+  // Toolbar: view switch, who is reviewing, zoom, exports
+  const viewTabs = h(
+    'div.view-switch',
+    { role: 'tablist', 'aria-label': 'View' },
+    VIEWS.map((v) =>
+      h('button.view-tab', { type: 'button', role: 'tab', dataset: { view: v.id }, title: `${v.help} (V switches views)`, on: { click: () => switchView(ctx, v.id) } }, v.label),
+    ),
+  );
   ui.toolbar.replaceChildren(
+    viewTabs,
+    h('span.tool-sep'),
     h(
       'span.reviewer',
       { title: session.readOnly ? 'Started with --read-only: marking is disabled' : 'Verdicts are recorded under this name (serve --reviewer)' },
@@ -65,14 +98,16 @@ export async function renderReview(app, { slug, recordId, attrId }, ui) {
   const arrows = new Arrows(state, pdfPane, dataPane);
   const tooltip = new Tooltip(document.getElementById('tooltip'));
   tooltip.checkName = (id) => state.checkDefs.get(id)?.name;
-  tooltip.extras = (attr) => ACTIONS.map((act) => act.tooltip?.(attr));
+  tooltip.extras = (item) => ACTIONS.map((act) => (item.isClaim ? act.claimTooltip?.(item) : act.tooltip?.(item)));
+  tooltip.recordLabel = (id) => recordName(state.recordById.get(id));
   view.onLayout = () => arrows.schedule();
   pdfPane.addEventListener('scroll', () => arrows.schedule(), { passive: true });
   dataPane.addEventListener('scroll', () => arrows.schedule(), { passive: true });
   window.addEventListener('resize', () => arrows.schedule());
 
-  const ctx = { state, view, arrows, tooltip, dataPane, slug, menu: new ActionMenu() };
+  const ctx = { state, view, arrows, tooltip, dataPane, slug, viewTabs, menu: new ActionMenu() };
   ctx.api = actionApi(ctx, session);
+  updateViewTabs(ctx);
   renderDataPane(ctx);
 
   try {
@@ -82,7 +117,9 @@ export async function renderReview(app, { slug, recordId, attrId }, ui) {
     return () => {};
   }
   buildMarkers(ctx);
-  if (attrId && state.rows.has(attrId)) select(ctx, attrId, { scrollPdf: true, scrollData: true });
+  const initial = state.mode === 'source' ? claimId : attrId;
+  if (initial && state.rows.has(initial)) select(ctx, initial, { scrollPdf: true, scrollData: true });
+  else setUrl(ctx);
 
   const onKey = (e) => onKeyDown(ctx, e);
   document.addEventListener('keydown', onKey);
@@ -103,6 +140,7 @@ function renderDataPane(ctx) {
   const { state, dataPane } = ctx;
   const { review } = state;
   state.rows.clear();
+  state.checkRows = [];
 
   const header = h(
     'div.data-header',
@@ -123,9 +161,21 @@ function renderDataPane(ctx) {
       : null,
   );
 
+  const parts = state.mode === 'source' ? renderSourceBody(ctx) : [renderRecordNav(ctx), renderRecordBody(ctx)];
+  const legend = h(
+    'div.legend',
+    {},
+    h('span', {}, h('i.swatch.swatch-value'), 'cited value'),
+    h('span', {}, h('i.swatch.swatch-context'), 'context (row/column/notes) — shown for the hovered or selected row'),
+  );
+  clear(dataPane).append(header, ...parts, legend);
+}
+
+function renderRecordNav(ctx) {
+  const { state } = ctx;
   const records = h('nav.records', { 'aria-label': 'Records' });
   const groups = new Map();
-  for (const r of review.records) {
+  for (const r of state.review.records) {
     const g = r.group ?? '';
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g).push(r);
@@ -156,20 +206,25 @@ function renderDataPane(ctx) {
       ),
     );
   }
+  return records;
+}
 
+/** Filter buttons for the current view; counts are over `rows` (every row the view could show). */
+function filterBar(ctx, rows) {
+  const { state } = ctx;
   const setFilter = (dim, values) => {
-    state.filters.set(dim.id, new Set(values));
+    state.filters[state.mode].set(dim.id, new Set(values));
     rerender(ctx);
   };
-  const filters = FILTERS.map((dim) => {
-    const shown = state.filters.get(dim.id);
+  return FILTERS[state.mode].map((dim) => {
+    const shown = state.filters[state.mode].get(dim.id);
     const all = shown.size === dim.values.length;
     return h(
       'div.filters',
       { dataset: { dim: dim.id } },
       h('span.filter-label', {}, dim.label),
       dim.values.map((v) => {
-        const n = state.record ? state.record.attributes.filter((a) => dim.of(a) === v).length : 0;
+        const n = rows.filter((a) => dim.of(a) === v).length;
         return h(
           'button.filter',
           {
@@ -194,96 +249,272 @@ function renderDataPane(ctx) {
       all ? null : h('button.filter-preset', { title: 'Show every value', on: { click: () => setFilter(dim, dim.values) } }, 'all'),
     );
   });
+}
 
-  const body = h('div.record-body');
-  if (!state.record) {
-    body.append(h('p.empty', {}, 'This extraction has no records.'));
-  } else {
-    const r = state.record;
-    const sticky = h(
-      'div.record-sticky',
+/** A row in either view: `item` is a record's value (by record) or a claim (by source); `i` its position. */
+function itemRow(ctx, item, i, extraMeta = []) {
+  const { state } = ctx;
+  const color = PALETTE[i % PALETTE.length];
+  const pages = [...new Set(item.sources.flatMap((s) => s.rects.map((x) => x.page)))];
+  const row = h(
+    'li.attr',
+    {
+      class: `attr status-${item.status}`,
+      tabindex: 0,
+      dataset: { attr: item.id },
+      style: { '--attr-color': color },
+      on: {
+        mouseenter: (e) => hover(ctx, [item.id], e),
+        mousemove: (e) => ctx.tooltip.move(e),
+        mouseleave: () => hover(ctx, []),
+        click: () => select(ctx, item.id === state.selected ? null : item.id, { scrollPdf: true }),
+        keydown: (e) => {
+          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            select(ctx, item.id, { scrollPdf: true });
+          }
+        },
+      },
+    },
+    h('span.attr-num', {}, String(i + 1)),
+    h('span.attr-name', {}, item.name),
+    h('span.attr-value', {}, formatValue(item)),
+    h(
+      'span.attr-meta',
       {},
-      h('div.record-title', {}, r.group ? h('span.record-title-group', {}, r.group) : null, h('h2', {}, r.label)),
-      filters,
-      shortcutHelp(),
-    );
-    body.append(sticky, r.description ? h('p.record-desc', {}, r.description) : null);
-    reserveStickySpace(ctx, sticky);
-    const list = h('ol.attrs');
-    r.attributes.forEach((a, i) => {
-      if (!isVisible(state, a)) return;
-      const color = PALETTE[i % PALETTE.length];
-      const pages = [...new Set(a.sources.flatMap((s) => s.rects.map((x) => x.page)))];
-      const row = h(
-        'li.attr',
+      item.note ? h('span.note-icon', { title: 'Has a note (hover to read)' }, 'ƒ') : null,
+      item.isClaim ? null : checkBadge(state, item),
+      h('span.status-badge', { class: `status-badge status-${item.status}`, title: STATUS_HELP[item.status] }, STATUS_LABEL[item.status]),
+      pages.length ? h('span.attr-pages', {}, `p.${pages.join(',')}`) : null,
+      ...extraMeta,
+    ),
+    h(
+      'span.attr-actions',
+      {},
+      ACTIONS.map((act) => (item.isClaim ? act.claimBadge?.(item) : act.badge?.(item))),
+      h(
+        'button.menu-btn',
         {
-          class: `attr status-${a.status}`,
-          tabindex: 0,
-          dataset: { attr: a.id },
-          style: { '--attr-color': color },
+          type: 'button',
+          title: 'Actions (m)',
+          'aria-haspopup': 'menu',
+          'aria-expanded': 'false',
           on: {
-            mouseenter: (e) => hover(ctx, [a.id], e),
-            mousemove: (e) => ctx.tooltip.move(e),
-            mouseleave: () => hover(ctx, []),
-            click: () => select(ctx, a.id === state.selected ? null : a.id, { scrollPdf: true }),
-            keydown: (e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                select(ctx, a.id, { scrollPdf: true });
-              }
+            click: (e) => {
+              e.stopPropagation();
+              openMenu(ctx, item, e.currentTarget);
             },
           },
         },
-        h('span.attr-num', {}, String(i + 1)),
-        h('span.attr-name', {}, a.name),
-        h('span.attr-value', {}, formatValue(a)),
-        h(
-          'span.attr-meta',
-          {},
-          a.note ? h('span.note-icon', { title: 'Has a note (hover to read)' }, 'ƒ') : null,
-          checkBadge(state, a),
-          h('span.status-badge', { class: `status-badge status-${a.status}`, title: STATUS_HELP[a.status] }, STATUS_LABEL[a.status]),
-          pages.length ? h('span.attr-pages', {}, `p.${pages.join(',')}`) : null,
-        ),
-        h(
-          'span.attr-actions',
-          {},
-          ACTIONS.map((act) => act.badge?.(a)),
-          h(
-            'button.menu-btn',
-            {
-              type: 'button',
-              title: 'Actions (m)',
-              'aria-haspopup': 'menu',
-              'aria-expanded': 'false',
-              on: {
-                click: (e) => {
-                  e.stopPropagation();
-                  openMenu(ctx, a, e.currentTarget);
-                },
-              },
-            },
-            '⋯',
-          ),
-        ),
-      );
-      row._index = i + 1;
-      state.rows.set(a.id, row);
-      list.append(row);
-    });
-    if (!list.children.length) list.append(h('li.empty', {}, 'No attributes match the filters.'));
-    body.append(list);
-    if (r.checks?.length) body.append(renderChecks(ctx, r));
-  }
-
-  const legend = h(
-    'div.legend',
-    {},
-    h('span', {}, h('i.swatch.swatch-value'), 'cited value'),
-    h('span', {}, h('i.swatch.swatch-context'), 'context (row/column/notes) — shown for the hovered or selected attribute'),
+        '⋯',
+      ),
+    ),
   );
+  row._index = i + 1;
+  state.rows.set(item.id, row);
+  return row;
+}
 
-  clear(dataPane).append(header, records, body, legend);
+function renderRecordBody(ctx) {
+  const { state } = ctx;
+  const body = h('div.record-body');
+  if (!state.record) {
+    body.append(h('p.empty', {}, 'This extraction has no records.'));
+    return body;
+  }
+  const r = state.record;
+  const sticky = h(
+    'div.record-sticky',
+    {},
+    h('div.record-title', {}, r.group ? h('span.record-title-group', {}, r.group) : null, h('h2', {}, r.label)),
+    filterBar(ctx, r.attributes),
+    shortcutHelp(state.mode),
+  );
+  body.append(sticky, r.description ? h('p.record-desc', {}, r.description) : null);
+  reserveStickySpace(ctx, sticky);
+  const list = h('ol.attrs');
+  r.attributes.forEach((a, i) => {
+    if (isVisible(state, a)) list.append(itemRow(ctx, a, i));
+  });
+  if (!list.children.length) list.append(h('li.empty', {}, 'No attributes match the filters.'));
+  body.append(list);
+  if (r.checks?.length) body.append(renderChecks(ctx, r));
+  return body;
+}
+
+// ---------------------------------------------------------------- by source
+
+/** Claims in reading order: page, then top to bottom (PDF y grows upwards), then left to right. */
+function sortByPosition(claims) {
+  const pos = (c) => {
+    const rect = c.sources.find((s) => s.role === 'value' && s.rects.length)?.rects[0] ?? c.sources.find((s) => s.rects.length)?.rects[0];
+    return rect ? [rect.page, -rect.r[3], rect.r[0]] : [Infinity, 0, 0];
+  };
+  for (const c of claims) c._pos = pos(c);
+  return claims.sort((a, b) => a._pos[0] - b._pos[0] || a._pos[1] - b._pos[1] || a._pos[2] - b._pos[2] || a.id.localeCompare(b.id));
+}
+
+const recordName = (r) => (r ? (r.group ? `${r.group} · ${r.label}` : r.label) : '?');
+
+function renderSourceBody(ctx) {
+  const { state } = ctx;
+  const claims = state.claimList;
+  const sticky = h(
+    'div.record-sticky',
+    {},
+    h(
+      'div.record-title',
+      {},
+      h('span.record-title-group', {}, 'All records'),
+      h('h2', {}, `${claims.length} values, in page order`),
+    ),
+    filterBar(ctx, claims),
+    shortcutHelp(state.mode),
+  );
+  reserveStickySpace(ctx, sticky);
+  const list = h('ol.attrs.claims');
+  let page = null;
+  claims.forEach((c, i) => {
+    if (!isVisible(state, c)) return;
+    const p = Number.isFinite(c._pos[0]) ? c._pos[0] : null;
+    if (p !== page || !list.children.length) {
+      list.append(h('li.page-sep', {}, p ? `Page ${p}` : 'No cited text'));
+      page = p;
+    }
+    const meta = [
+      c.uses.length > 1 ? h('span.uses-count', { title: c.uses.map((a) => recordName(state.recordById.get(a.recordId))).join('\n') }, `${c.uses.length} records`) : null,
+    ];
+    const row = itemRow(ctx, c, i, meta);
+    if (c.id === state.selected) row.append(useList(ctx, c));
+    list.append(row);
+  });
+  if (!list.children.length) list.append(h('li.empty', {}, 'No values match the filters.'));
+  return [h('div.record-body', {}, sticky, list)];
+}
+
+/** Under the selected claim: every record using it, each with its own ✓ / ✗ ("does it apply here?"). */
+function useList(ctx, claim) {
+  const { state } = ctx;
+  return h(
+    'div.use-list',
+    { on: { click: (e) => e.stopPropagation() } },
+    h('div.use-head', {}, claim.uses.length === 1 ? 'Used by 1 record. Does the value apply to it?' : `Used by ${claim.uses.length} records. Does the value apply to each?`),
+    h(
+      'ul',
+      {},
+      claim.uses.map((a) => {
+        const r = state.recordById.get(a.recordId);
+        return h(
+          'li.use',
+          {
+            class: `use review-${a.review?.use?.state ?? 'unreviewed'}`,
+            on: { mouseenter: () => showRecordSources(ctx, r), mouseleave: () => showRecordSources(ctx, null) },
+          },
+          h(
+            'button.use-record',
+            { type: 'button', title: 'Open this record in the record view', on: { click: () => switchView(ctx, 'record', { recordId: r.id, attrId: a.id }) } },
+            r.group ? h('span.use-group', {}, `${r.group} · `) : null,
+            r.label,
+          ),
+          ACTIONS.map((act) => act.useControls?.(a, ctx.api)),
+        );
+      }),
+    ),
+  );
+}
+
+/** Outline a record's own sources (its column header, band…) while its line under a claim is hovered. */
+function showRecordSources(ctx, record) {
+  const { view } = ctx;
+  for (const el of ctx.recordSourceMarkers ?? []) el.remove();
+  ctx.recordSourceMarkers = [];
+  for (const s of record?.sources ?? []) {
+    for (const rect of s.rects ?? []) {
+      const pct = view.rectToPercent(rect.page, rect.r);
+      const overlay = view.overlayFor(rect.page);
+      if (!pct || !overlay) continue;
+      const el = h('div.marker.role-context.check-src.show', {
+        style: { left: `${pct.left}%`, top: `${pct.top}%`, width: `${pct.width}%`, height: `${pct.height}%` },
+      });
+      overlay.append(el);
+      ctx.recordSourceMarkers.push(el);
+    }
+  }
+}
+
+/** Keep the record list under the selected claim only (cheaper than re-rendering 300 rows on every click). */
+function updateUseList(ctx) {
+  const { state } = ctx;
+  if (state.mode !== 'source') return;
+  for (const el of ctx.dataPane.querySelectorAll('.use-list')) el.remove();
+  const claim = state.selected && state.claimById.get(state.selected);
+  if (claim) state.rows.get(claim.id)?.append(useList(ctx, claim));
+}
+
+// ---------------------------------------------------------------- switching views
+
+function updateViewTabs(ctx) {
+  for (const b of ctx.viewTabs.children) {
+    const on = b.dataset.view === ctx.state.mode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+}
+
+/**
+ * Switch views, keeping your place: a selected value opens its claim, a selected claim opens it in the
+ * current record (if it uses it) or the first record that does. `target` picks an explicit record/claim.
+ */
+function switchView(ctx, mode, target = {}) {
+  const { state } = ctx;
+  if (mode === state.mode && !target.recordId && !target.claimId) return;
+  if (mode === 'source' && !state.claimById.size) return;
+  const from = state.selected ? itemById(state, state.selected) : null;
+  let sel = null;
+  if (mode === 'source') {
+    sel = target.claimId ?? (from && !from.isClaim ? from.claim : null);
+  } else {
+    const claim = from?.isClaim ? from : null;
+    const users = claim?.uses.map((a) => a.recordId) ?? [];
+    const recId = target.recordId ?? (claim ? (users.includes(state.record?.id) ? state.record.id : users[0]) : state.record?.id);
+    state.record = state.recordById.get(recId) ?? state.record;
+    sel = target.attrId ?? claim?.field ?? null;
+  }
+  state.mode = mode;
+  localStorage.setItem(VIEW_KEY, mode);
+  state.selected = null;
+  ctx.menu.close();
+  ctx.tooltip.hide();
+  showRecordSources(ctx, null);
+  updateViewTabs(ctx);
+  // The row to show might be hidden by this view's filters: show everything rather than lose it.
+  const item = sel && itemById(state, sel);
+  if (item && !isVisible(state, item)) state.filters[mode] = new Map(FILTERS[mode].map((d) => [d.id, new Set(d.values)]));
+  renderDataPane(ctx);
+  ctx.dataPane.scrollTop = 0;
+  buildMarkers(ctx);
+  if (sel && state.rows.has(sel)) select(ctx, sel, { scrollPdf: true, scrollData: true });
+  else setUrl(ctx);
+}
+
+/** The rows the current view can show, in order (before filters). */
+function items(state) {
+  return state.mode === 'source' ? state.claimList : (state.record?.attributes ?? []);
+}
+
+function itemById(state, id) {
+  return state.mode === 'source' ? state.claimById.get(id) : state.record?.attributes.find((a) => a.id === id);
+}
+
+/** Deep link for the current view and selection (replaceState: switching views never reloads the PDF). */
+function setUrl(ctx) {
+  const { state } = ctx;
+  const enc = encodeURIComponent;
+  const url =
+    state.mode === 'source'
+      ? `#/s/${enc(ctx.slug)}${state.selected ? `/${enc(state.selected)}` : ''}`
+      : `#/r/${enc(ctx.slug)}${state.record ? `/${enc(state.record.id)}` : ''}${state.selected ? `/${enc(state.selected)}` : ''}`;
+  history.replaceState(null, '', url);
 }
 
 // ---------------------------------------------------------------- checks
@@ -340,14 +571,26 @@ function countStatus(record, status) {
 
 // ---------------------------------------------------------------- filters and actions
 
-/** Filter dimensions: the validator's status, plus one per action that declares a filter. */
-const FILTERS = [
-  { id: 'status', label: 'Status', values: STATUSES, labels: STATUS_LABEL, help: STATUS_HELP, of: (a) => a.status },
-  ...ACTIONS.map((act) => act.filter).filter(Boolean),
-];
+/** Filter dimensions per view: the validator's status, plus one per action that declares a filter. */
+const STATUS_FILTER = { id: 'status', label: 'Status', values: STATUSES, labels: STATUS_LABEL, help: STATUS_HELP, of: (a) => a.status };
+const SHARING_FILTER = {
+  id: 'sharing',
+  label: 'Used by',
+  values: ['single', 'shared'],
+  labels: { single: 'one record', shared: 'several' },
+  help: {
+    single: 'Values used by a single record.',
+    shared: 'Values shared by several records: confirming one covers all of them.',
+  },
+  of: (c) => (c.uses.length > 1 ? 'shared' : 'single'),
+};
+const FILTERS = {
+  record: [STATUS_FILTER, ...ACTIONS.map((act) => act.filter).filter(Boolean)],
+  source: [STATUS_FILTER, SHARING_FILTER, ...ACTIONS.map((act) => act.claimFilter).filter(Boolean)],
+};
 
-function isVisible(state, attr) {
-  return FILTERS.every((d) => state.filters.get(d.id).has(d.of(attr)));
+function isVisible(state, item) {
+  return FILTERS[state.mode].every((d) => state.filters[state.mode].get(d.id).has(d.of(item)));
 }
 
 /** Re-render the data pane in place (keeps scroll position and selection). */
@@ -367,13 +610,13 @@ function reserveStickySpace(ctx, sticky) {
 }
 
 /** Every shortcut, generated from the same lists that bind them (so none can be hidden). */
-function shortcutHelp() {
+function shortcutHelp(mode) {
   return h(
     'div.kbd-help',
     { 'aria-label': 'Keyboard shortcuts' },
     [
       ...SCREEN_KEYS.map((k) => [k.keys, k.name]),
-      ...MENU_ITEMS.filter((it) => it.key).map((it) => [[it.key.toUpperCase()], it.name.replace(/…$/, '').toLowerCase()]),
+      ...MENU_ITEMS[mode].filter((it) => it.key).map((it) => [[it.key.toUpperCase()], it.name.replace(/…$/, '').toLowerCase()]),
     ].map(([keys, name]) => h('span.kbd-item', {}, keys.map((k) => h('kbd', {}, k)), ` ${name}`)),
   );
 }
@@ -382,7 +625,7 @@ function openMenu(ctx, attr, anchor) {
   if (!anchor) return;
   if (ctx.state.selected !== attr.id) select(ctx, attr.id, { scrollPdf: true });
   ctx.tooltip.hide();
-  ctx.menu.open(anchor, attr, ctx.api);
+  ctx.menu.open(anchor, attr, ctx.api, MENU_ITEMS[ctx.state.mode]);
 }
 
 function rerender(ctx) {
@@ -408,7 +651,7 @@ function actionApi(ctx, session) {
   const { state } = ctx;
   return {
     session,
-    row: (attr) => state.rows.get(attr.id) ?? null,
+    row: (item) => state.rows.get(item.id) ?? null,
     async post(input) {
       let body;
       try {
@@ -430,9 +673,14 @@ function actionApi(ctx, session) {
         for (const a of r.attributes) {
           const x = byKey.get(`${r.id}\u0000${a.id}`);
           if (!x) continue;
-          if (x.fingerprint !== a.fingerprint) changed = true;
+          if (x.fingerprints.claim !== a.fingerprints.claim || x.fingerprints.use !== a.fingerprints.use) changed = true;
           a.review = x.review;
         }
+      }
+      const claims = new Map((body.claims ?? []).map((c) => [c.id, c]));
+      for (const c of state.review.claims ?? []) {
+        const x = claims.get(c.id);
+        if (x) c.review = x.review;
       }
       state.review.summary = body.summary;
       rerender(ctx);
@@ -459,7 +707,7 @@ function switchRecord(ctx, record) {
   const { state } = ctx;
   state.record = record;
   state.selected = null;
-  history.replaceState(null, '', `#/r/${encodeURIComponent(ctx.slug)}/${encodeURIComponent(record.id)}`);
+  setUrl(ctx);
   const scroll = ctx.dataPane.scrollTop;
   renderDataPane(ctx);
   ctx.dataPane.scrollTop = scroll;
@@ -473,8 +721,7 @@ function buildMarkers(ctx) {
   view.clearMarkers();
   state.markers.clear();
   state.spots.clear();
-  if (!state.record) return;
-  state.record.attributes.forEach((a, i) => {
+  items(state).forEach((a, i) => {
     if (!state.rows.has(a.id)) return; // filtered out
     const color = PALETTE[i % PALETTE.length];
     const els = [];
@@ -517,7 +764,7 @@ function buildMarkers(ctx) {
   });
   // Check sources (e.g. where the document states a formula): context boxes, shown while the check is hovered.
   state.checkMarkers.clear();
-  for (const res of state.record.checks ?? []) {
+  for (const res of (state.mode === 'record' && state.record?.checks) || []) {
     const def = state.checkDefs.get(res.id);
     const els = [];
     for (const s of def?.sources ?? []) {
@@ -548,11 +795,11 @@ function hover(ctx, attrIds, event, checkId = null) {
   applyHighlight(ctx);
   ctx.arrows.schedule();
   if (checkId) {
-    const res = state.record.checks.find((c) => c.id === checkId);
+    const res = state.record?.checks.find((c) => c.id === checkId);
     return tooltip.showCheck(state.checkDefs.get(checkId), res, event);
   }
   if (!state.hovered.length) return tooltip.hide();
-  const attrs = state.hovered.map((id) => state.record.attributes.find((a) => a.id === id)).filter(Boolean);
+  const attrs = state.hovered.map((id) => itemById(state, id)).filter(Boolean);
   tooltip.show(attrs, event);
 }
 
@@ -562,14 +809,12 @@ function focusSet(state) {
 
 function select(ctx, attrId, { scrollPdf = false, scrollData = false } = {}) {
   const { state, view } = ctx;
+  const changed = state.selected !== attrId;
   state.selected = attrId;
+  if (changed) updateUseList(ctx);
   applyHighlight(ctx);
+  setUrl(ctx);
   if (attrId) {
-    history.replaceState(
-      null,
-      '',
-      `#/r/${encodeURIComponent(ctx.slug)}/${encodeURIComponent(state.record.id)}/${encodeURIComponent(attrId)}`,
-    );
     const els = state.markers.get(attrId) ?? [];
     const target = els.find((e) => e._primary) ?? els[0];
     if (scrollPdf && target) {
@@ -618,13 +863,17 @@ function onKeyDown(ctx, e) {
     select(ctx, null);
     return;
   }
+  if (e.key === 'v' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    return switchView(ctx, state.mode === 'source' ? 'record' : 'source');
+  }
   if (state.selected && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    const attr = state.record?.attributes.find((a) => a.id === state.selected);
+    const attr = itemById(state, state.selected);
     if (attr && e.key === 'm') {
       e.preventDefault();
       return openMenu(ctx, attr, state.rows.get(attr.id)?.querySelector('.menu-btn'));
     }
-    const item = MENU_ITEMS.find((it) => it.key === e.key);
+    const item = MENU_ITEMS[state.mode].find((it) => it.key === e.key);
     if (attr && item && !item.disabled?.(attr, ctx.api)) {
       e.preventDefault();
       return item.run(attr, ctx.api);
@@ -682,6 +931,8 @@ class Arrows {
       if (!row) continue;
       const rowBox = row.getBoundingClientRect();
       const isFocus = focus.has(attrId);
+      // By source there are hundreds of rows: only rows on screen (or focused) get arrows, else the gutter fills up.
+      if (state.mode === 'source' && !isFocus && (rowBox.bottom < dataBox.top || rowBox.top > dataBox.bottom)) continue;
       for (const el of els) {
         // Arrows from value sources always; from context sources only when focused.
         if (!el._primary && !(isFocus && el.classList.contains('role-context'))) continue;
@@ -724,6 +975,8 @@ class Arrows {
 }
 
 // ---------------------------------------------------------------- tooltip
+
+const usedByText = (names) => (names.length <= 3 ? names.join('; ') : `${names.slice(0, 3).join('; ')} and ${names.length - 3} more`);
 
 class Tooltip {
   constructor(el) {
@@ -771,6 +1024,18 @@ class Tooltip {
         ? h('pre.tt-raw', {}, JSON.stringify(attr.value))
         : null,
       attr.note ? h('div.tt-note', {}, h('span.tt-note-label', {}, 'Note / logic'), attr.note) : null,
+      attr.isClaim
+        ? h('div.tt-type', {}, h('span.tt-type-label', {}, 'used by'), usedByText(attr.uses.map((a) => this.recordLabel?.(a.recordId) ?? a.recordId)))
+        : attr.claim
+          ? h(
+              'div.tt-type',
+              {},
+              h('span.tt-type-label', {}, 'claim'),
+              attr.sharedWith?.length
+                ? `${attr.claim}, shared with ${attr.sharedWith.length} other record${attr.sharedWith.length > 1 ? 's' : ''}`
+                : attr.claim,
+            )
+          : null,
       attr.issues?.length ? h('ul.tt-issues', {}, attr.issues.map((i) => h('li', {}, i))) : null,
       ...(this.extras?.(attr) ?? []),
       attr.checks?.length

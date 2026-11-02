@@ -22,8 +22,15 @@ PDF ──prepare──▶ words.json + text/page-NNN.txt      every word gets a
   don't depend on any renderer.
 - **The AI is checked, not trusted.** Each citation carries the quote the AI claims it read. The
   validator compares it with the real words and checks that the value appears in them. A value that
-  needed interpretation must carry a `note`, which is shown on hover, and is marked `derived` for
-  human review.
+  needed judgement must carry a `note`, which is shown on hover, and is marked `interpreted` (or
+  `computed`, for a declared formula or unit conversion) for human review.
+- **Shared claims, not repeated values** (format 2). `extraction.json` holds *contexts* (table titles,
+  row/column headers, notes, each cited once), *claims* (one value for one field, with its citations), and
+  *records* that map every field to a claim. When several records take a value from the same cell, they
+  point at the same claim. That's enforced: two claims with the same field, words and value are an error
+  (even with different notes), and two claims taking *different* values from the same words both need a note.
+  In M.2292, 704 record values come from 319 claims. `ai-extractor migrate` converts format-1 files.
+  Review by source/claim is planned in `docs/plans/2026-11-02-shared-claims.md`.
 - **Values are typed data, not strings.** Each field is declared once with a unit and a
   [JSON Schema](https://json-schema.org/) (draft 2020-12, validated with Ajv) for its value. Shared
   definitions `ai-extractor:range`, `ai-extractor:integer-range` and `ai-extractor:reference` live in
@@ -32,40 +39,55 @@ PDF ──prepare──▶ words.json + text/page-NNN.txt      every word gets a
   `not_applicable`.
 - **Cross-field checks.** `extraction.json` can declare relations between values, e.g.
   `eirp_10 == max_power_10 + antenna_gain - feeder_loss` (tolerance 0.5). A small hand-written evaluator
-  runs them per record (`src/expr.js`, no `eval`). A failing check flags every value it uses. This catches
+  runs them per record (`src/expr.js`, no `eval`). A failing check flags every claim whose value it uses (in every
+  record that shares that claim). This catches
   values read from the wrong cell even when their type is fine. The viewer lists the checks per record
   with the values filled in (`59 = 46 + 16 − 3 = 59`), and hovering one highlights the values involved.
-- **Statuses:** `verified` · `derived` · `flagged` · `not_found` · `not_applicable`; checks: `pass` · `fail` · `skipped`.
-- **Human review is human-only.** In the viewer, a person marks each attribute *correct* or *incorrect*.
-  Agents may write and rewrite `extraction.json`, but they never record verdicts. A verdict is tied to
-  a fingerprint of the attribute, so if the agent changes the attribute afterwards, the verdict no
-  longer counts and the attribute goes back to *needs review*. Review states:
-  `unreviewed` · `outdated` (changed since it was reviewed) · `rejected` · `confirmed`.
+- **Statuses:** `literal` · `interpreted` · `computed` · `flagged` · `not_found` · `not_applicable`; checks: `pass` · `fail` · `skipped`.
+- **Human review is human-only.** In the viewer, a person reviews two things: each *claim* (is the value
+  correctly read from those words, for this field?) and each *use* (does that value apply to this record?).
+  A shared claim is reviewed once for every record that uses it, but a right value can still be wrong for
+  some of its records, so uses are reviewed separately. Agents may write and rewrite `extraction.json`, but
+  they never record verdicts. Review states: `unreviewed` · `outdated` (changed since it was reviewed) ·
+  `rejected` · `confirmed`. A record's value is confirmed when both its claim and its use are.
 
 ## Human review
 
-Every attribute in `review.json` carries a `fingerprint`: the sha256 of the attribute as the agent wrote it
-(value, status, note, `derived`, sources), plus its field declaration (name, unit, schema), its record's
-id/group/label/description, and the PDF's sha256. A verdict stores the fingerprint the reviewer saw.
-It only counts while the fingerprint still matches. Otherwise the attribute is `outdated`.
+Verdicts are tied to fingerprints (sha256 of canonical JSON), and only count while the fingerprint still matches.
+Otherwise the claim or use is `outdated`:
+
+- **Claim fingerprint:** the claim as written (value, status, note, `interpreted` / `computed`, sources; not its id; `interpreted` is hashed under its old name `derived`, so renaming kept verdicts), the
+  contexts it cites, its field declaration (name, unit, schema), and the PDF's sha256. It does not include which
+  records use it, so a new record using a confirmed claim doesn't reopen the claim. It only adds an unreviewed use.
+- **Use fingerprint:** the record (id, group, label, description, its own sources and their contexts), the field
+  id, and *where* the claim's value comes from (value words and context words), not how it was read. Fixing a
+  misread value (same cell) reopens the claim but keeps the confirmed uses. Pointing a record at another cell
+  reopens that use. When two claims read the same words differently, which reading the record takes is part
+  of the use.
+- Verdicts are matched by fingerprint, so an agent renaming a claim without changing it keeps its verdicts.
 
 Verdicts are appended to `extractions/<slug>/audit.jsonl`, one JSON event per line, and are never
 rewritten:
 
 ```json
-{"v":1,"id":"…","type":"verdict","at":"2026-11-02T18:00:00.000Z","by":"Artur","target":{"record":"1_2ghz-suburban","attribute":"antenna_height"},"fingerprint":"9f2c…","verdict":"incorrect","comment":"This is the 2 GHz column"}
+{"v":2,"id":"…","type":"verdict","at":"2026-11-02T18:00:00.000Z","by":"Artur","target":{"claim":"t3.height.suburban"},"fingerprint":"9f2c…","verdict":"correct"}
+{"v":2,"id":"…","type":"verdict","at":"2026-11-02T18:00:05.000Z","by":"Artur","target":{"use":{"record":"2_3ghz-suburban","field":"antenna_height"}},"fingerprint":"41ab…","verdict":"incorrect","comment":"This is the 1–2 GHz figure"}
 ```
 
 - `verdict` is `correct`, `incorrect` or `cleared` (undo). The latest event for the current fingerprint wins.
-- The only way to write events is the viewer (`POST /api/reviews/<slug>/events`). The server stamps
-  `id`/`at`/`by`, and it rejects a verdict whose fingerprint no longer matches the file on disk (HTTP 409).
+- The only way to write events is the viewer (`POST /api/reviews/<slug>/events`, one event or
+  `{ "events": [...] }` recorded all-or-nothing). The server stamps `id`/`at`/`by`, and it rejects a verdict
+  whose fingerprint no longer matches the file on disk (HTTP 409).
   So you can't confirm a value that changed after you loaded the page. There is no CLI or library
   command that writes verdicts, and the skill forbids agents from editing `audit.jsonl`. This is a policy,
   not cryptography: anyone with write access to the folder can still edit the file.
+- Events from before shared claims (`target: { record, attribute }`) are shown as history on the matching use
+  but no longer count.
 - The reviewer name is `serve --reviewer <name>`, else `$AI_EXTRACTOR_REVIEWER`, else `git config user.name`,
   else the OS user. `serve --read-only` disables writes, e.g. for sharing a viewer.
-- Agents can *read* verdicts: `validate` lists `incorrect` attributes with the reviewer's comment, so the
-  agent can fix them. The fix changes the fingerprint, which sends the attribute back for re-review.
+- Agents can *read* verdicts: `validate` lists rejected claims (with the records that use them) and rejected
+  uses, with the reviewer's comment, so the agent can fix them. The fix changes the fingerprint, which sends
+  it back for re-review.
 
 ## Roadmap
 
@@ -75,8 +97,9 @@ plug into two extension points, so they don't spread through the code:
 1. **Audit events** (`src/audit.js`): each event type (`verdict` today) registers how to validate a
    submitted event and how to fold the log into the review. A new kind of human action is a new entry,
    with no new file format and no new endpoint.
-2. **Attribute actions** (`viewer/actions.js`): each action registers its menu items (name + shortcut), a
-   state badge, tooltip lines and a filter dimension. The review screen builds the ⋯ menu, the key bindings
+2. **Row actions** (`viewer/actions.js`): each action registers its menu items (name + shortcut), a
+   state badge, tooltip lines and a filter dimension, for record rows (`items`, `badge`…) and claim rows
+   (`claimItems`, `claimBadge`…), plus controls on a claim's record list (`useControls`). The review screen builds the ⋯ menu, the key bindings
    and the shortcut list from the same item declarations, so no shortcut is undocumented, and clashing keys
    are reported in the console.
 
@@ -136,6 +159,7 @@ npx ai-extractor serve            # or: node /path/to/ai-extractor/bin/ai-extrac
 | `prepare <pdf-or-url> [--slug s] [--title t] [--force]` | Copy the PDF into `extractions/<slug>/` and index every word |
 | `find <slug> <text> [--page n]` | Print citable refs (`p12:56-57`) for text |
 | `validate <slug> [--json]` | Check `extraction.json`, write `review.json`; exit 1 on problems. Also lists attributes a human marked incorrect |
+| `migrate <slug> [--force]` | Convert a format-1 `extraction.json` to format 2 (keeps `extraction.v1.json`; never touches `audit.jsonl`) |
 | `export <slug> [--format json\|csv\|schema] [--out f]` | Typed values per record (flagged values → `null`), or the JSON Schema of that export |
 | `list` | Extractions and their summaries |
 | `serve [--port 4317] [--no-open] [--reviewer name] [--read-only]` | Review viewer; people mark attributes correct/incorrect there |
@@ -145,18 +169,29 @@ All commands accept `--dir <path>` (default `$AI_EXTRACTOR_DIR` or `./extraction
 ### Viewer
 
 - **List:** one item per extraction.
-- **Review:** records are grouped as chips, e.g. frequency band → deployment.
+- **Two views**, switched with the **By source / By record** tabs in the toolbar or `V`. Switching keeps your
+  place (a selected value opens its claim and back), and the URL follows (`#/s/<slug>/<claim>`,
+  `#/r/<slug>/<record>/<field>`). The viewer remembers the last view you used; it starts with **by source**.
+  - **By source:** every value once, in page order (with page separators), whichever records use it. Filter by
+    status, *used by* (one record / several) and review state. Select a value to list the
+    records using it, each with ✓/✗ (does the value apply to this record?); click a record name to open it in
+    the record view. Keys: `Y` value is correct, `N` value is incorrect (all records using it), `A` correct for
+    every record listed (the fast path).
+  - **By record:** one record at a time; records are grouped as chips, e.g. frequency band → deployment.
 - **Markers and arrows:** each cited value has a yellow marker with a number tag matching its row. Arrows
   run from every on-screen marker to its attribute. Row/column/footnote context is outlined for the
   hovered or selected attribute.
 - **Hover** a row or a marker to see the value, status, **note / logic**, and every quoted source. A
   marker shared by several attributes lists all of them.
 - **Click** a row to scroll the PDF to its source, or click a marker to jump to its row. Use ↑/↓ to step
-  through attributes and +/−/0 to zoom. Deep links work: `#/r/<slug>/<record>/<attribute>`.
+  through rows and +/−/0 to zoom.
 - **Actions:** each row has a **⋯** menu (or press `M` on the selected row) listing every action with its
-  shortcut, e.g. *Mark correct* `Y` and *Mark incorrect…* `N`. Shortcuts also work directly on the selected row,
-  and all of them are listed under the filters. *Mark incorrect…* asks for an optional comment, which the agent
-  sees in `validate`. Choosing the active verdict again undoes it. The row shows the review state as a badge. Filter by **Status** and **Review**
+  shortcut. By record: *Mark correct* `Y` (confirms the value and that it applies to this record), *Value is incorrect…* `N`
+  (rejects the claim, so for every record using it; the label says how many), *Wrong for this record…* `R`
+  (rejects only this record's use). Shortcuts also work directly on the selected row, and all of them are listed
+  under the filters. The two "incorrect" actions ask for an optional comment, which the agent sees in `validate`.
+  Choosing the active verdict again undoes it. The tooltip shows the value's and this record's review separately
+  when they differ. The row shows the review state as a badge. Filter by **Status** and **Review**
   (`unreviewed`, `changed`, `incorrect`, `confirmed`). **needs review** shows unreviewed + changed, and
   alt-click a filter to show only that value. With a filter on, marking a row moves the selection to the
   next one, so ↓/`y`/`n` is a fast review loop. Record chips show how many attributes still need review, and
@@ -183,7 +218,7 @@ npx ai-extractor export itu-r-m2292-imt-bs-non-aas --format schema > bs.schema.j
       "aclr": { "publisher": "3GPP", "document": "TS 36.104", "version": "11.2.0", "section": "6.6.2" },
       "downtilt": null, …
     },
-    "status": { "antenna_height": "verified", "downtilt": "not_applicable", … }
+    "status": { "antenna_height": "literal", "downtilt": "not_applicable", … }
   }]
 }
 ```
@@ -204,7 +239,7 @@ extractions/<slug>/
   source.pdf        the cited document (sha256 recorded; not for git)
   words.json        word index with boxes (prepare)
   text/page-NNN.txt AI-readable pages with word IDs (prepare)
-  extraction.json   AI output: values + citations (schema/extraction.schema.json)
+  extraction.json   AI output: contexts, claims (values + citations), records → claims (schema/extraction.schema.json)
   review.json       resolved boxes + statuses (validate; the viewer recomputes it on every load)
   audit.jsonl       human review log, append-only, written only by the viewer (keep it; commit it if you commit extractions)
 ```
@@ -215,7 +250,7 @@ extractions/<slug>/
 import { prepare, validateExtraction, findText, startServer, exportData, exportCsv, readAudit } from 'ai-extractor';
 ```
 
-The library can read the review log (`readAudit`, `applyAudit`, `attributeFingerprint`) but has no
+The library can read the review log (`readAudit`, `applyAudit`, `claimFingerprint`, `useFingerprint`) but has no
 function that writes verdicts.
 
 ## Development
@@ -225,5 +260,5 @@ npm test          # node:test; builds fixture PDFs with known word positions (in
 node main.js      # viewer for ./extractions
 ```
 
-Layout: `src/` (words, prepare, validate, schema (Ajv), types (schema readers), expr + checks, audit (review log), export, find, server), `bin/` (CLI), `viewer/` (no build step; `actions.js` = per-attribute actions;
+Layout: `src/` (words, prepare, validate, migrate (format 1 → 2), schema (Ajv), types (schema readers), expr + checks, audit (review log), export, find, server), `bin/` (CLI), `viewer/` (no build step; `actions.js` = per-attribute actions;
 pdf.js is served from `node_modules`), `skills/ai-extractor/SKILL.md`, `schema/`, `test/`.

@@ -1,8 +1,7 @@
-// The ⋯ actions menu of an attribute row: every registered action item with its shortcut.
+// The ⋯ actions menu of a row (a record's value, or a claim): the view's registered action items with their shortcuts.
 // One menu at a time, positioned next to its button; ↑/↓ + Enter, the item's own key, Esc or a click outside.
 
 import { h } from './dom.js';
-import { MENU_ITEMS } from './actions.js';
 
 export class ActionMenu {
   #el = null;
@@ -12,8 +11,8 @@ export class ActionMenu {
     return this.#el !== null;
   }
 
-  /** Open for `attr` next to `anchor` (the ⋯ button). Toggles if already open for that button. */
-  open(anchor, attr, api) {
+  /** Open for `attr` next to `anchor` (the ⋯ button) with `items`. Toggles if already open for that button. */
+  open(anchor, attr, api, items) {
     const reopen = this.#el?._anchor === anchor;
     this.close();
     if (reopen) return;
@@ -21,7 +20,7 @@ export class ActionMenu {
     let lastAction = null;
     const buttons = [];
     const list = [];
-    for (const item of MENU_ITEMS) {
+    for (const item of items) {
       if (lastAction !== null && item.action !== lastAction) list.push(h('div.menu-sep', { role: 'separator' }));
       lastAction = item.action;
       const disabled = item.disabled?.(attr, api) ?? null;
@@ -59,7 +58,7 @@ export class ActionMenu {
         const step = e.key === 'ArrowDown' ? 1 : -1;
         buttons[(i + step + buttons.length) % buttons.length]?.focus();
       } else {
-        const item = MENU_ITEMS.find((it) => it.key === e.key && !e.ctrlKey && !e.metaKey && !e.altKey);
+        const item = items.find((it) => it.key === e.key && !e.ctrlKey && !e.metaKey && !e.altKey);
         if (item && !item.disabled?.(attr, api)) {
           e.preventDefault();
           this.#run(item, attr, api);

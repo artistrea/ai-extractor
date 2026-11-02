@@ -2,14 +2,35 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/artistreak/ai-extractor/schema/extraction.schema.json",
   "title": "ai-extractor extraction.json",
-  "description": "Written by the AI. Fields are declared once with a JSON Schema and unit; every record gives a typed value per field and cites word IDs from words.json (see text/page-NNN.txt). Positions are never written by the AI; `ai-extractor validate` resolves them, checks the quotes and checks every value against its field's JSON Schema (src/schema.js) and runs the cross-field \"checks\".",
+  "description": "Written by the AI (format 2). Fields are declared once with a JSON Schema and unit. Contexts (table titles, row/column headers, notes) are cited once; claims give one typed value for one field with word-ID citations; records map every field to a claim, so records that take a value from the same cell share one claim. Positions are never written by the AI; `ai-extractor validate` resolves them, checks the quotes, checks every value against its field's JSON Schema (src/schema.js) and runs the cross-field \"checks\". Format-1 files (records → attributes) are converted with `ai-extractor migrate`.",
   "type": "object",
-  "required": ["fields", "records"],
+  "required": [
+    "format",
+    "fields",
+    "claims",
+    "records"
+  ],
   "properties": {
-    "title": { "type": "string", "description": "Human title for this extraction (shown in the review list)." },
-    "prompt": { "type": "string", "description": "The user's request, verbatim." },
-    "createdAt": { "type": "string", "format": "date-time" },
-    "createdBy": { "type": "string", "description": "Model / tool that produced the extraction." },
+    "format": {
+      "const": 2,
+      "description": "Extraction file format. 2 = contexts + claims + records."
+    },
+    "title": {
+      "type": "string",
+      "description": "Human title for this extraction (shown in the review list)."
+    },
+    "prompt": {
+      "type": "string",
+      "description": "The user's request, verbatim."
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "createdBy": {
+      "type": "string",
+      "description": "Model / tool that produced the extraction."
+    },
     "notes": {
       "type": "string",
       "description": "Extraction-wide notes: how records were chosen, scope decisions, caveats."
@@ -20,17 +41,29 @@
       "description": "One declaration per attribute: the same type and unit apply in every record. Order = display/export order.",
       "items": {
         "type": "object",
-        "required": ["id", "name", "schema"],
+        "required": [
+          "id",
+          "name",
+          "schema"
+        ],
         "additionalProperties": false,
         "properties": {
-          "id": { "type": "string", "description": "snake_case, stable; used as the key in exports." },
+          "id": {
+            "type": "string",
+            "description": "snake_case, stable; used as the key in exports."
+          },
           "name": {
             "type": "string",
             "description": "Human name, with qualifiers (e.g. '(10 MHz channel)', '(spec)')."
           },
-          "description": { "type": "string" },
+          "description": {
+            "type": "string"
+          },
           "unit": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "pattern": "^[^\\s()\\[\\]{},;]+$",
             "description": "Single machine-readable token (dBm, dB, dBi, m, km, deg, %, MHz, dB/dB, cells/macro_cell) for the value (list items, range bounds). Units of object members go inside the schema as {\"unit\": \"dBm\"}."
           },
@@ -43,14 +76,23 @@
     },
     "checks": {
       "type": "array",
-      "description": "Declarative cross-field checks, run per record (src/checks.js, grammar in src/expr.js). A failing check flags every value it uses; a check is skipped when a value it needs is null, n/a or flagged. Never remove or loosen a check to make validation pass unless a human says so.",
+      "description": "Declarative cross-field checks, run per record (src/checks.js, grammar in src/expr.js). A failing check flags every value it uses; a check is skipped when a value it needs is null, not applicable or flagged. Never remove or loosen a check to make validation pass unless a human says so.",
       "items": {
         "type": "object",
-        "required": ["id", "expr"],
+        "required": [
+          "id",
+          "expr"
+        ],
         "additionalProperties": false,
         "properties": {
-          "id": { "type": "string", "description": "Unique, stable id." },
-          "name": { "type": "string", "description": "Human name shown in the viewer." },
+          "id": {
+            "type": "string",
+            "description": "Unique, stable id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Human name shown in the viewer."
+          },
           "expr": {
             "type": "string",
             "description": "Boolean expression over numeric field references (field ids, dot paths into ranges/objects: cell_radius_range.max, pattern_params.ka). Operators + - * / ^, == != < <= > >=, and or not, parentheses. Functions: db(x)=10·log10(x), lin(x)=10^(x/10), log10, ln, sqrt, abs, min, max, round, na(field), missing(field)."
@@ -59,84 +101,251 @@
             "type": "string",
             "description": "Optional guard expression; the check is skipped where it is false (e.g. \"na(feeder_loss)\")."
           },
-          "tolerance": { "type": "number", "minimum": 0, "default": 1e-09, "description": "Allowed |a − b| for == and !=." },
+          "tolerance": {
+            "type": "number",
+            "minimum": 0,
+            "default": 1e-09,
+            "description": "Allowed |a − b| for == and !=."
+          },
           "note": {
             "type": "string",
             "description": "Where the relation comes from / what it assumes. Shown on hover."
           },
           "sources": {
             "type": "array",
-            "items": { "$ref": "#/$defs/source" },
+            "items": {
+              "$ref": "#/$defs/source"
+            },
             "description": "Optional citations, e.g. where the document states the formula."
+          }
+        }
+      }
+    },
+    "contexts": {
+      "type": "array",
+      "description": "Cited labels that claims and records refer to by id: a table title, a row or column header, a footnote. Cited and quote-checked once.",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "words",
+          "quote"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable, readable id, e.g. \"t3.col.rural\"."
+          },
+          "words": {
+            "$ref": "#/$defs/words"
+          },
+          "quote": {
+            "type": "string",
+            "description": "Exactly the text at those words."
+          },
+          "kind": {
+            "type": "string",
+            "description": "table, row or column drive the table view; anything else (note, definition, band…) is free text."
+          },
+          "label": {
+            "type": "string",
+            "description": "Short label shown in the viewer (defaults to kind)."
+          },
+          "in": {
+            "type": "string",
+            "description": "Id of the parent context, e.g. a row or column → its table."
+          }
+        }
+      }
+    },
+    "claims": {
+      "type": "array",
+      "description": "One typed value for one field, read from cited words. Records that take the same value from the same words with the same reading must share one claim (duplicates are an error). Claims that read the same words differently each need a note.",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "field"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable, readable id, e.g. \"t3.antenna_height.rural\"."
+          },
+          "field": {
+            "type": "string",
+            "description": "A field id from \"fields\"."
+          },
+          "value": {
+            "description": "Must match the field's \"schema\" (e.g. 46 for a number, {\"min\": 0.5, \"max\": 3} for ai-extractor:range). null only with status not_found / not_applicable. Never a number-with-unit string.",
+            "type": [
+              "number",
+              "string",
+              "boolean",
+              "array",
+              "object",
+              "null"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "description": "Logic, formula, mapping or caveat. Shown on hover. Required when the value is interpreted, computed or not_found."
+          },
+          "interpreted": {
+            "type": "boolean",
+            "description": "Set true when judgement was needed even though the value appears literally (e.g. picking one entry of '43/46/46' by position, mapping a class to a scenario). Needs a note. A value that does not appear literally and has a note is interpreted by default."
+          },
+          "computed": {
+            "type": "boolean",
+            "description": "Set true when the value was calculated from cited numbers (arithmetic, unit conversion) with no other judgement. Needs a note giving the formula. Do not combine with interpreted."
+          },
+          "status": {
+            "enum": [
+              "not_found",
+              "not_applicable"
+            ],
+            "description": "not_found: the document does not give it (note required). not_applicable: the document says it does not apply to this record, e.g. an 'n.a.' cell; cite where it says so. If you only infer that it does not apply, use not_found with a note. All other statuses are computed."
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional; must equal the field's unit if given."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/source"
+                },
+                {
+                  "$ref": "#/$defs/contextRef"
+                }
+              ]
+            },
+            "description": "Value words inline (role \"value\"), context either inline or as { \"context\": id }."
           }
         }
       }
     },
     "records": {
       "type": "array",
-      "description": "One record per thing being described (e.g. per frequency band × deployment). Every record has every field.",
+      "description": "One record per thing being described (e.g. per frequency band × deployment). Every record maps every field to a claim.",
       "items": {
         "type": "object",
-        "required": ["id", "label", "attributes"],
+        "required": [
+          "id",
+          "label",
+          "values"
+        ],
+        "additionalProperties": false,
         "properties": {
-          "id": { "type": "string", "description": "Stable, unique, URL-safe id." },
-          "label": { "type": "string" },
+          "id": {
+            "type": "string",
+            "description": "Stable, unique, URL-safe id."
+          },
+          "label": {
+            "type": "string"
+          },
           "group": {
             "type": "string",
             "description": "Optional grouping shown above the record chips (e.g. a frequency range)."
           },
-          "description": { "type": "string" },
-          "attributes": { "type": "array", "items": {"$ref": "#/$defs/attribute"} }
+          "description": {
+            "type": "string"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/source"
+                },
+                {
+                  "$ref": "#/$defs/contextRef"
+                }
+              ]
+            },
+            "description": "What the record is (its column header, band, scenario): context role only. Shown when reviewing its values."
+          },
+          "values": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "field id → claim id, for every declared field."
+          }
         }
       }
     }
   },
   "$defs": {
-    "attribute": {
-      "type": "object",
-      "required": ["id"],
-      "properties": {
-        "id": { "type": "string", "description": "A field id from \"fields\"." },
-        "value": {
-          "description": "Must match the field's \"schema\" (e.g. 46 for a number, {\"min\": 0.5, \"max\": 3} for ai-extractor:range). null only with status not_found / not_applicable. Never a number-with-unit string.",
-          "type": ["number", "string", "boolean", "array", "object", "null"]
-        },
-        "note": {
-          "type": "string",
-          "description": "Logic, formula, mapping or caveat. Shown on hover. Required when the value is derived or not_found."
-        },
-        "derived": {
-          "type": "boolean",
-          "description": "Set true when interpretation was needed even if the value appears literally (e.g. picking one entry of '43/46/46' by position, mapping a class to a scenario)."
-        },
-        "status": {
-          "enum": ["not_found", "not_applicable"],
-          "description": "not_found: the document does not give it (note required). not_applicable: it does not apply to this record, e.g. an 'n.a.' cell (cite it, or explain in a note). All other statuses are computed."
-        },
-        "sources": { "type": "array", "items": {"$ref": "#/$defs/source"} }
-      }
-    },
     "source": {
       "type": "object",
-      "required": ["words", "quote"],
+      "required": [
+        "words",
+        "quote"
+      ],
       "properties": {
         "role": {
-          "enum": ["value", "context"],
+          "enum": [
+            "value",
+            "context"
+          ],
           "default": "value",
           "description": "value = the text the value comes from (yellow marker, arrow). context = row label, column header, footnote, table title."
         },
         "words": {
-          "description": "Word references: \"p<page>:<id>\", \"p<page>:<first>-<last>\", \"p<page>:<id>-p<page2>:<id2>\", or an array of these for non-contiguous words.",
-          "oneOf": [
-            { "type": "string" },
-            { "type": "array", "items": {"type": "string"}, "minItems": 1 }
-          ]
+          "$ref": "#/$defs/words"
         },
         "quote": {
           "type": "string",
           "description": "Exactly the text at those words (whitespace/case/dash differences are tolerated)."
         },
-        "label": { "type": "string", "description": "Optional short label, e.g. 'row', 'column', 'footnote 3'." }
+        "label": {
+          "type": "string",
+          "description": "Optional short label, e.g. 'row', 'column', 'footnote 3'."
+        }
+      },
+      "additionalProperties": false
+    },
+    "words": {
+      "description": "Word references: \"p<page>:<id>\", \"p<page>:<first>-<last>\", \"p<page>:<id>-p<page2>:<id2>\", or an array of these for non-contiguous words.",
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      ]
+    },
+    "contextRef": {
+      "type": "object",
+      "required": [
+        "context"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "context": {
+          "type": "string",
+          "description": "Id of an entry in \"contexts\"."
+        },
+        "label": {
+          "type": "string",
+          "description": "Optional label overriding the context's own."
+        },
+        "role": {
+          "const": "context"
+        }
       }
     }
   }

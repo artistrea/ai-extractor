@@ -1,7 +1,8 @@
 // Export a validated extraction as typed data for downstream tools (simulations, spreadsheets).
 //
 // JSON: { document, fields: [{ id, name, unit, schema }], records: [{ id, group, label, values: { field: typedValue|null },
-//          status: { field: status } }] }  — values are exactly the typed values from extraction.json.
+//          status: { field: status }, claims: { field: claimId } }] }  — values are exactly the typed values from
+//          extraction.json; `claims` traces each value back to the claim (and its citations) it came from.
 // CSV:  one row per record; ranges/objects split into sub-columns; units in the header ("antenna_height [m]").
 // Schema: a standalone JSON Schema (2020-12) for the JSON export, so consumers can generate types
 //         (datamodel-code-generator → pydantic, json-schema-to-typescript, …) or validate it.
@@ -26,12 +27,14 @@ export function exportData(review) {
       const byId = new Map(r.attributes.map((a) => [a.id, a]));
       const values = {};
       const status = {};
+      const claims = {};
       for (const f of review.fields) {
         const a = byId.get(f.id);
         values[f.id] = a && a.status !== 'flagged' ? a.value : null;
         status[f.id] = a ? a.status : 'missing';
+        claims[f.id] = a?.claim ?? null;
       }
-      return { id: r.id, group: r.group, label: r.label, values, status };
+      return { id: r.id, group: r.group, label: r.label, values, status, claims };
     }),
   };
 }
@@ -131,7 +134,7 @@ export function exportSchema(review) {
         items: {
           title: 'Record',
           type: 'object',
-          required: ['id', 'label', 'values', 'status'],
+          required: ['id', 'label', 'values', 'status', 'claims'],
           additionalProperties: false,
           properties: {
             id: { type: 'string' },
@@ -144,6 +147,14 @@ export function exportSchema(review) {
               required: ids,
               additionalProperties: false,
               properties: Object.fromEntries(ids.map((id) => [id, { $ref: '#/$defs/status' }])),
+            },
+            claims: {
+              title: 'Claims',
+              description: 'Id of the claim (in extraction.json / review.json) each value comes from.',
+              type: 'object',
+              required: ids,
+              additionalProperties: false,
+              properties: Object.fromEntries(ids.map((id) => [id, nullableString])),
             },
           },
         },

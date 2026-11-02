@@ -41,7 +41,7 @@ const TYPES = {
   '.icc': 'application/octet-stream',
 };
 
-const MAX_BODY = 64 * 1024;
+const MAX_BODY = 256 * 1024; // a batch of verdicts (e.g. confirming every use of a claim)
 
 export function createServer({ root = defaultRoot(), readOnly = false, reviewer = defaultReviewer() } = {}) {
   return http.createServer(async (req, res) => {
@@ -122,19 +122,20 @@ async function postEvent(req, res, { root, slug, reviewer }) {
   }
   const { review, errors } = await validateExtraction({ slug, root, write: false }).catch((e) => ({ review: null, errors: [e.message] }));
   if (!review) return sendJson(res, { error: errors.join('\n') }, 404);
-  let event;
+  let events;
   try {
-    event = await recordEvent({ dir: extractionDir(root, slug), review, input, by: reviewer });
+    events = await recordEvent({ dir: extractionDir(root, slug), review, input, by: reviewer });
   } catch (e) {
     if (e instanceof AuditError) return sendJson(res, { error: e.message }, e.status);
     throw e;
   }
-  // Send back every attribute's fresh review state (cheap, and generic over event types).
+  // Send back every claim's and attribute's fresh review state (cheap, and generic over event types).
   const { review: fresh } = await validateExtraction({ slug, root, write: false });
   sendJson(res, {
-    event,
+    events,
     summary: fresh.summary,
-    states: fresh.records.flatMap((r) => r.attributes.map((a) => ({ record: r.id, attribute: a.id, fingerprint: a.fingerprint, review: a.review }))),
+    claims: fresh.claims.map((c) => ({ id: c.id, fingerprint: c.fingerprint, review: c.review })),
+    states: fresh.records.flatMap((r) => r.attributes.map((a) => ({ record: r.id, attribute: a.id, fingerprints: a.fingerprints, review: a.review }))),
   });
 }
 

@@ -4,11 +4,12 @@ import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { prepare } from '../src/prepare.js';
 import { validateExtraction } from '../src/validate.js';
+import { migrateExtraction, renameKeys, FORMAT } from '../src/migrate.js';
 import { findText } from '../src/find.js';
 import { exportData, exportCsv, exportSchema } from '../src/export.js';
 import fs from 'node:fs/promises';
 import { startServer } from '../src/server.js';
-import { FILES, defaultRoot, listSlugs, extractionDir, readJson, exists } from '../src/store.js';
+import { FILES, defaultRoot, listSlugs, extractionDir, readJson, writeJson, exists } from '../src/store.js';
 
 const HELP = `ai-extractor — auditable structured-data extraction from PDFs
 
@@ -20,7 +21,12 @@ Usage:
   ai-extractor validate <slug> [--json]
       Check extraction.json citations against the PDF and write review.json.
       Exits 1 if anything is flagged or the file is malformed.
-      Also lists attributes a human reviewer marked incorrect (with their comment).
+      Also lists claims (values) and record links a human reviewer marked incorrect (with their comment).
+  ai-extractor migrate <slug> [--force]
+      Convert a format-1 extraction.json (records → attributes) to format 2 (contexts, shared claims,
+      records → claims). Keeps the old file as extraction.v1.json (--force overwrites an existing backup).
+      On a format-2 file, applies key renames ("derived" → "interpreted"); verdicts are kept.
+      Never touches audit.jsonl. Generated claim/context ids can be renamed afterwards.
   ai-extractor export <slug> [--format json|csv|schema] [--out <file>]
       Typed values per record (fields declare a JSON Schema + unit). Flagged values are exported as null.
       --format schema: JSON Schema of the JSON export (for datamodel-code-generator, json-schema-to-typescript…).
@@ -111,6 +117,36 @@ async function main() {
       const bad = errors.length > 0 || !review || review.summary.flagged > 0;
       return bad ? 1 : 0;
     }
+    case 'migrate': {
+      const slug = args[0];
+      if (!slug) throw usage('migrate needs <slug>');
+      const dir = extractionDir(root, slug);
+      const file = path.join(dir, FILES.extraction);
+      const backup = path.join(dir, FILES.extractionV1);
+      const text = await fs.readFile(file, 'utf8');
+      const v1 = JSON.parse(text);
+      if (v1.format === FORMAT) {
+        const renamed = renameKeys(v1);
+        if (!renamed) {
+          console.log(`${slug}: already in format ${FORMAT}, nothing to rename`);
+          return 0;
+        }
+        await writeJson(file, v1);
+        console.log(`${slug}: renamed "derived" → "interpreted" in ${renamed} claims`);
+        const { review, errors } = await validateExtraction({ slug, root });
+        printValidation(slug, review, errors);
+        return errors.length || !review || review.summary.flagged ? 1 : 0;
+      }
+      if ((await exists(backup)) && !opts.force) throw new Error(`${backup} already exists; pass --force to overwrite it`);
+      const { extraction, problems, stats } = migrateExtraction(v1);
+      await fs.writeFile(backup, text);
+      await writeJson(file, extraction);
+      for (const p of problems) console.log(`WARN   ${p}`);
+      console.log(`${slug}: ${stats.attributes} attributes → ${stats.claims} claims, ${stats.contexts} contexts (old file: ${FILES.extractionV1})`);
+      const { review, errors } = await validateExtraction({ slug, root });
+      printValidation(slug, review, errors);
+      return errors.length || !review || review.summary.flagged ? 1 : 0;
+    }
     case 'export': {
       const slug = args[0];
       if (!slug) throw usage('export needs <slug>');
@@ -167,22 +203,30 @@ async function main() {
 }
 
 function summaryLine(s) {
-  return `${s.records} records, ${s.attributes} attributes: ${s.verified} verified, ${s.derived} derived, ${s.flagged} flagged, ${s.not_found} not found, ${s.not_applicable ?? 0} n/a${
+  return `${s.records} records, ${s.attributes} attributes${s.claims ? ` from ${s.claims.total} claims (${s.claims.shared} shared)` : ''}: ${s.literal} literal, ${s.interpreted} interpreted, ${s.computed} computed, ${s.flagged} flagged, ${s.not_found} not found, ${s.not_applicable ?? 0} not applicable${
     s.checks && s.checks.pass + s.checks.fail + s.checks.skipped ? `; checks: ${s.checks.pass} pass, ${s.checks.fail} fail, ${s.checks.skipped} skipped` : ''
   }${
-    s.review ? `; human review: ${s.review.confirmed} confirmed, ${s.review.rejected} incorrect, ${s.review.outdated} changed since review, ${s.review.unreviewed} unreviewed` : ''
+    s.review ? `; human review (values): ${s.review.confirmed} confirmed, ${s.review.rejected} incorrect, ${s.review.outdated} changed since review, ${s.review.unreviewed} unreviewed${s.review.claims ? ` (claims: ${s.review.claims.confirmed} of ${s.claims.total} confirmed)` : ''}` : ''
   }`;
 }
 
-/** Attributes a human marked incorrect (still current: fixing the attribute makes them "outdated"). */
+/**
+ * What a human marked incorrect (still current: fixing it makes the verdict "outdated"): claims whose value is
+ * wrong (for every record using them), and uses (a record pointing at the wrong claim).
+ */
 function rejectedList(review) {
   if (!review) return [];
   const out = [];
+  for (const c of review.claims ?? []) {
+    if (c.review?.state !== 'rejected') continue;
+    const l = c.review.latest;
+    out.push({ claim: c.id, name: c.name, usedBy: c.usedBy, by: l.by, at: l.at, comment: l.comment });
+  }
   for (const r of review.records) {
     for (const a of r.attributes) {
-      if (a.review?.state === 'rejected') {
-        out.push({ record: r.id, attribute: a.id, name: a.name, by: a.review.latest.by, at: a.review.latest.at, comment: a.review.latest.comment });
-      }
+      if (a.review?.use?.state !== 'rejected') continue;
+      const l = a.review.use.latest;
+      out.push({ record: r.id, attribute: a.id, claim: a.claim, name: a.name, by: l.by, at: l.at, comment: l.comment });
     }
   }
   return out;
@@ -206,12 +250,15 @@ function printValidation(slug, review, errors) {
     console.log(`FLAG   ${f.record} / ${f.attribute} (${f.name})`);
     for (const i of f.issues) console.log(`         - ${i}`);
   }
+  for (const w of review.warnings ?? []) console.log(`WARN   ${w}`);
   const checkNames = new Map((review.checks ?? []).map((c) => [c.id, c.name]));
   for (const r of review.records) {
     for (const c of r.checks ?? []) if (c.status === 'fail') console.log(`CHECK  ${r.id} / ${checkNames.get(c.id) ?? c.id}: ${c.detail}`);
   }
   for (const x of rejectedList(review)) {
-    console.log(`HUMAN  ${x.record} / ${x.attribute} (${x.name}) marked incorrect by ${x.by}${x.comment ? `: ${x.comment}` : ' (no comment)'}`);
+    const why = x.comment ? `: ${x.comment}` : ' (no comment)';
+    if (x.record) console.log(`HUMAN  ${x.record} / ${x.attribute} (${x.name}): claim "${x.claim}" marked wrong for this record by ${x.by}${why}`);
+    else console.log(`HUMAN  claim "${x.claim}" (${x.name}, used by ${x.usedBy.join(', ') || 'no record'}): value marked incorrect by ${x.by}${why}`);
   }
   console.log(`${slug}: ${summaryLine(review.summary)}`);
   console.log(errors.length || review.summary.flagged ? 'Validation FAILED.' : 'Validation passed. Wrote review.json.');

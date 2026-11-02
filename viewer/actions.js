@@ -1,55 +1,78 @@
-// Per-attribute actions on the review screen. The review screen renders whatever is registered in
-// ACTIONS, so a new action (resolve a reference, ask an agent, multi-user review…) is one more entry
-// here plus, if it records something, an event type in src/audit.js. An action may contribute:
+// Actions on the review screen. The screen renders whatever is registered in ACTIONS, so a new action
+// (resolve a reference, ask an agent, multi-user review…) is one more entry here plus, if it records
+// something, an event type in src/audit.js. The screen has two views: *by record* (rows = one record's
+// values, `attr`) and *by source* (rows = claims, `claim`, each with the list of records using it).
+// An action may contribute:
 //
-//   items    [{ id, name, key, label?(attr), active?(attr), disabled?(attr, api), run(attr, api) }]
-//            entries in the row's ⋯ menu. `key` is the shortcut on the selected attribute; the menu
-//            and the legend show it, so every shortcut is discoverable. Keys must be unique (checked below).
-//   badge(attr)          → Node | null   compact state shown in the row, next to the ⋯ button
-//   filter               { id, label, values, labels, help, of(attr), presets? }  a filter dimension
-//   tooltip(attr)        → Node | null   lines in the attribute's hover tooltip
-//   chip(record)         → Node | null   badge on the record chip
+//   items      [{ id, name, key, label?(attr), active?(attr), disabled?(attr, api), run(attr, api) }]
+//              entries in a value row's ⋯ menu (by record). `key` is the shortcut on the selected row; the menu
+//              and the legend show it, so every shortcut is discoverable. Keys must be unique per view (checked below).
+//   claimItems same, for a claim row's ⋯ menu (by source)
+//   badge(attr) / claimBadge(claim)      → Node | null   compact state in the row, next to the ⋯ button
+//   filter / claimFilter                 { id, label, values, labels, help, of(row), presets? }  a filter dimension
+//   tooltip(attr) / claimTooltip(claim)  → Node | null   lines in the row's hover tooltip
+//   chip(record)                         → Node | null   badge on the record chip
+//   useControls(attr, api)               → Node | null   controls on a record line under the selected claim
 //
-// api: { session: { reviewer, readOnly }, post(input) → Promise<boolean>, row(attr) → li element }
+// api: { session: { reviewer, readOnly }, post(event | { events: [...] }) → Promise<boolean>, row(item) → li element }
+// attr: a record's value; attr.claim / attr.sharedWith / attr.fingerprints.{claim,use} / attr.review.{state,claim,use}
+// claim: review.claims[i] + claim.uses (the attrs of every record using it) + claim.review
 
 import { h } from './dom.js';
 
 const REVIEW_LABEL = { unreviewed: 'unreviewed', outdated: 'changed', rejected: 'incorrect', confirmed: 'confirmed' };
 const REVIEW_HELP = {
-  unreviewed: 'No person has reviewed this attribute yet.',
-  outdated: 'The attribute changed after it was reviewed (value, sources, note, field or record). Review it again.',
-  rejected: 'A reviewer marked this attribute incorrect. The agent should fix it; the fix sends it back for review.',
-  confirmed: 'A reviewer confirmed this attribute, and it has not changed since.',
+  unreviewed: 'Not reviewed yet: neither the value nor its use in this record has been confirmed.',
+  outdated: 'Changed after it was reviewed (value, sources, note, field or record). Review it again.',
+  rejected: 'A reviewer marked the value, or its use in this record, incorrect. The agent should fix it; the fix sends it back for review.',
+  confirmed: 'A reviewer confirmed the value and that it applies to this record, and neither has changed since.',
 };
 
+// Two things are reviewed per attribute (src/audit.js): its *claim* (the value as read from the PDF, shared by
+// every record using it) and its *use* (this record takes that claim). attr.review = { state (combined), claim, use }.
+const NONE = { state: 'unreviewed', latest: null, history: [] };
 const reviewState = (attr) => attr.review?.state ?? 'unreviewed';
-const currentVerdict = (attr) => attr.review?.latest?.verdict ?? null;
+const part = (attr, which) => attr.review?.[which] ?? NONE;
+const verdictOf = (attr, which) => part(attr, which).latest?.verdict ?? null;
 const when = (at) => (at ? new Date(at).toLocaleString() : '');
 const readOnly = (attr, api) => (api.session.readOnly ? 'read-only viewer' : null);
+const shared = (attr) => attr.sharedWith?.length ?? 0;
 
-function setVerdict(attr, api, verdict, comment) {
-  return api.post({
-    type: 'verdict',
-    target: { record: attr.recordId, attribute: attr.id },
-    fingerprint: attr.fingerprint,
-    verdict,
-    comment,
-  });
+function verdictEvent(attr, which, verdict, comment) {
+  const target = which === 'claim' ? { claim: attr.claim } : { use: { record: attr.recordId, field: attr.id } };
+  return { type: 'verdict', target, fingerprint: attr.fingerprints[which], verdict, comment };
 }
+const claimEvent = (claim, verdict, comment) => ({ type: 'verdict', target: { claim: claim.id }, fingerprint: claim.fingerprint, verdict, comment });
 
-function openCommentForm(attr, api) {
-  const row = api.row(attr);
-  if (!row || row.querySelector('.verdict-form')) return row?.querySelector('.verdict-form input')?.focus();
-  const input = h('input', { type: 'text', placeholder: 'What is wrong? (optional, the agent reads this)', maxlength: 4000 });
+/** Post one or several verdicts at once (the server records a batch all-or-nothing). */
+function postEvents(api, events) {
+  return events.length ? api.post(events.length === 1 ? events[0] : { events }) : Promise.resolve(true);
+}
+const setVerdicts = (attr, api, list) => postEvents(api, list.map(([which, verdict, comment]) => verdictEvent(attr, which, verdict, comment)));
+
+const CLAIM_PLACEHOLDER = (n) => `What is wrong with the value?${n > 1 ? ` (applies to all ${n} records)` : ''} Optional; the agent reads this.`;
+const FORM = {
+  claim: { placeholder: (attr) => CLAIM_PLACEHOLDER(shared(attr) + 1), submit: 'Mark value incorrect' },
+  use: { placeholder: () => 'Why does this value not apply to this record? Optional; the agent reads this.', submit: 'Mark wrong for this record' },
+};
+
+/** A one-line "what is wrong?" form appended to `container`; `onSubmit(comment)` records the verdict. */
+function openCommentForm(container, kind, { placeholder, submit, onSubmit }) {
+  if (!container) return;
+  const open = container.querySelector(':scope > .verdict-form');
+  if (open?.dataset.which === kind) return open.querySelector('input').focus();
+  open?.remove();
+  const input = h('input', { type: 'text', placeholder, maxlength: 4000 });
   const close = () => form.remove();
   const form = h(
     'form.verdict-form',
     {
+      dataset: { which: kind },
       on: {
         click: (e) => e.stopPropagation(),
         submit: (e) => {
           e.preventDefault();
-          setVerdict(attr, api, 'incorrect', input.value);
+          onSubmit(input.value);
         },
         keydown: (e) => {
           e.stopPropagation();
@@ -58,11 +81,43 @@ function openCommentForm(attr, api) {
       },
     },
     input,
-    h('button.verdict-submit', { type: 'submit' }, 'Mark incorrect'),
+    h('button.verdict-submit', { type: 'submit' }, submit),
     h('button.verdict-cancel', { type: 'button', on: { click: close } }, 'Cancel'),
   );
-  row.append(form);
+  container.append(form);
   input.focus();
+}
+const rejectPart = (attr, api, which, container = api.row(attr)) =>
+  openCommentForm(container, which, { ...FORM[which], placeholder: FORM[which].placeholder(attr), onSubmit: (c) => setVerdicts(attr, api, [[which, 'incorrect', c]]) });
+
+// ---- claims (by-source view): a claim row's state is the worse of its own and every record's use of it
+const SEVERITY = { confirmed: 0, unreviewed: 1, outdated: 2, rejected: 3 };
+const worse = (a, b) => (SEVERITY[a] >= SEVERITY[b] ? a : b);
+const claimPart = (claim) => claim.review ?? NONE;
+const claimVerdict = (claim) => claimPart(claim).latest?.verdict ?? null;
+const useStates = (claim) => (claim.uses ?? []).map((a) => part(a, 'use').state);
+export const claimRowState = (claim) => useStates(claim).reduce(worse, claimPart(claim).state);
+const allConfirmed = (claim) => claimRowState(claim) === 'confirmed';
+
+/** One tooltip line about the claim or the use. */
+function reviewLine(prefix, p) {
+  const lead = prefix ? `${prefix}: ` : '';
+  if (p.state === 'unreviewed') {
+    const old = p.history.filter((x) => x.legacy && x.verdict !== 'cleared').at(-1);
+    const hint = old ? ` (${old.by ?? 'someone'} marked it ${old.verdict} before values became shared claims)` : '';
+    return h('div.tt-review-part.review-unreviewed', {}, `${lead}${prefix ? 'not reviewed' : 'Not reviewed yet'}${hint}`);
+  }
+  if (p.state === 'outdated') {
+    const last = p.history.filter((x) => !x.legacy && x.verdict !== 'cleared').at(-1);
+    return h('div.tt-review-part.review-outdated', {}, `${lead}changed since ${last.by ?? 'someone'} marked it ${last.verdict} (${when(last.at)})`);
+  }
+  const l = p.latest;
+  return h(
+    'div.tt-review-part',
+    { class: `tt-review-part review-${p.state}` },
+    `${lead}${p.state === 'confirmed' ? 'confirmed' : 'marked incorrect'} by ${l.by ?? 'someone'} · ${when(l.at)}`,
+    l.comment ? h('div.tt-review-comment', {}, `“${l.comment}”`) : null,
+  );
 }
 
 const verdictAction = {
@@ -74,19 +129,42 @@ const verdictAction = {
       id: 'correct',
       name: 'Mark correct',
       key: 'y',
-      label: (attr) => (currentVerdict(attr) === 'correct' ? 'Undo “correct”' : 'Mark correct'),
-      active: (attr) => currentVerdict(attr) === 'correct',
+      label: (attr) => (reviewState(attr) === 'confirmed' ? 'Undo “correct”' : 'Mark correct'),
+      active: (attr) => reviewState(attr) === 'confirmed',
       disabled: readOnly,
-      run: (attr, api) => setVerdict(attr, api, currentVerdict(attr) === 'correct' ? 'cleared' : 'correct'),
+      // "Correct" here asserts both: the value is right, and it applies to this record. Undo clears this
+      // record's part, and the value's too when no other record uses it.
+      run: (attr, api) => {
+        if (reviewState(attr) === 'confirmed') return setVerdicts(attr, api, [['use', 'cleared'], ...(shared(attr) ? [] : [['claim', 'cleared']])]);
+        return setVerdicts(
+          attr,
+          api,
+          ['claim', 'use'].filter((w) => part(attr, w).state !== 'confirmed').map((w) => [w, 'correct']),
+        );
+      },
     },
     {
-      id: 'incorrect',
-      name: 'Mark incorrect…',
+      id: 'value-incorrect',
+      name: 'Value is incorrect…',
       key: 'n',
-      label: (attr) => (currentVerdict(attr) === 'incorrect' ? 'Undo “incorrect”' : 'Mark incorrect…'),
-      active: (attr) => currentVerdict(attr) === 'incorrect',
+      label: (attr) =>
+        verdictOf(attr, 'claim') === 'incorrect'
+          ? 'Undo “value incorrect”'
+          : shared(attr)
+            ? `Value is incorrect (all ${shared(attr) + 1} records)…`
+            : 'Value is incorrect…',
+      active: (attr) => verdictOf(attr, 'claim') === 'incorrect',
       disabled: readOnly,
-      run: (attr, api) => (currentVerdict(attr) === 'incorrect' ? setVerdict(attr, api, 'cleared') : openCommentForm(attr, api)),
+      run: (attr, api) => (verdictOf(attr, 'claim') === 'incorrect' ? setVerdicts(attr, api, [['claim', 'cleared']]) : rejectPart(attr, api, 'claim')),
+    },
+    {
+      id: 'use-incorrect',
+      name: 'Wrong for this record…',
+      key: 'r',
+      label: (attr) => (verdictOf(attr, 'use') === 'incorrect' ? 'Undo “wrong for this record”' : 'Wrong for this record…'),
+      active: (attr) => verdictOf(attr, 'use') === 'incorrect',
+      disabled: readOnly,
+      run: (attr, api) => (verdictOf(attr, 'use') === 'incorrect' ? setVerdicts(attr, api, [['use', 'cleared']]) : rejectPart(attr, api, 'use')),
     },
   ],
 
@@ -107,24 +185,127 @@ const verdictAction = {
     presets: [{ label: 'needs review', values: ['unreviewed', 'outdated'] }],
   },
 
+  // One line while value and record agree; two ("Value: …" / "This record: …") when they differ.
   tooltip(attr) {
-    const r = attr.review;
-    const state = reviewState(attr);
-    if (state === 'unreviewed') return h('div.tt-review.review-unreviewed', {}, 'Not reviewed yet');
-    if (state === 'outdated') {
-      const last = r.history.filter((x) => x.verdict !== 'cleared').at(-1);
-      return h(
-        'div.tt-review.review-outdated',
-        {},
-        `Changed since ${last.by ?? 'someone'} marked it ${last.verdict} (${when(last.at)}). Review again.`,
-      );
-    }
-    const l = r.latest;
+    const claim = part(attr, 'claim');
+    const use = part(attr, 'use');
+    const same = claim.state === use.state && (claim.state === 'unreviewed' || claim.state === 'confirmed');
+    if (same) return h('div.tt-review', {}, reviewLine(null, use.latest && claim.latest && use.latest.at < claim.latest.at ? claim : use));
+    return h('div.tt-review', {}, reviewLine(shared(attr) ? `Value (shared by ${shared(attr) + 1} records)` : 'Value', claim), reviewLine('This record', use));
+  },
+
+  claimItems: [
+    {
+      id: 'claim-correct',
+      name: 'Value is correct',
+      key: 'y',
+      label: (c) => (claimVerdict(c) === 'correct' ? 'Undo “value correct”' : 'Value is correct'),
+      active: (c) => claimVerdict(c) === 'correct',
+      disabled: readOnly,
+      run: (c, api) => postEvents(api, [claimEvent(c, claimVerdict(c) === 'correct' ? 'cleared' : 'correct')]),
+    },
+    {
+      id: 'claim-incorrect',
+      name: 'Value is incorrect…',
+      key: 'n',
+      label: (c) => (claimVerdict(c) === 'incorrect' ? 'Undo “value incorrect”' : c.uses.length > 1 ? `Value is incorrect (all ${c.uses.length} records)…` : 'Value is incorrect…'),
+      active: (c) => claimVerdict(c) === 'incorrect',
+      disabled: readOnly,
+      run: (c, api) =>
+        claimVerdict(c) === 'incorrect'
+          ? postEvents(api, [claimEvent(c, 'cleared')])
+          : openCommentForm(api.row(c), 'claim', {
+              placeholder: CLAIM_PLACEHOLDER(c.uses.length),
+              submit: 'Mark value incorrect',
+              onSubmit: (comment) => postEvents(api, [claimEvent(c, 'incorrect', comment)]),
+            }),
+    },
+    {
+      // The fast path: value right *and* every record listed under it takes it. Rejections stay one click away.
+      id: 'claim-all',
+      name: 'Correct for every record',
+      key: 'a',
+      label: (c) => (c.uses.length > 1 ? `Correct for all ${c.uses.length} records` : 'Correct for its record'),
+      disabled: (c, api) => readOnly(c, api) ?? (allConfirmed(c) ? 'already confirmed' : null),
+      run: (c, api) =>
+        postEvents(api, [
+          ...(claimPart(c).state === 'confirmed' ? [] : [claimEvent(c, 'correct')]),
+          ...c.uses.filter((a) => part(a, 'use').state !== 'confirmed').map((a) => verdictEvent(a, 'use', 'correct')),
+        ]),
+    },
+  ],
+
+  claimBadge(claim) {
+    return this.badge({ review: { state: claimRowState(claim) } });
+  },
+
+  claimFilter: {
+    id: 'review',
+    label: 'Review',
+    values: ['unreviewed', 'outdated', 'rejected', 'confirmed'],
+    labels: REVIEW_LABEL,
+    help: {
+      unreviewed: 'The value, or one of the records using it, is not reviewed yet.',
+      outdated: 'The value or one of its record links changed after it was reviewed.',
+      rejected: 'The value, or its use in one of the records, was marked incorrect.',
+      confirmed: 'The value and every record using it are confirmed.',
+    },
+    of: claimRowState,
+    presets: [{ label: 'needs review', values: ['unreviewed', 'outdated'] }],
+  },
+
+  claimTooltip(claim) {
+    const n = claim.uses.length;
+    const count = (s) => useStates(claim).filter((x) => x === s).length;
+    const parts = [count('confirmed') && `${count('confirmed')} confirmed`, count('rejected') && `${count('rejected')} incorrect`, count('outdated') && `${count('outdated')} changed`]
+      .filter(Boolean)
+      .join(', ');
     return h(
       'div.tt-review',
-      { class: `tt-review review-${state}` },
-      `${state === 'confirmed' ? 'Confirmed' : 'Marked incorrect'} by ${l.by ?? 'someone'} · ${when(l.at)}`,
-      l.comment ? h('div.tt-review-comment', {}, `“${l.comment}”`) : null,
+      {},
+      reviewLine('Value', claimPart(claim)),
+      h('div.tt-review-part', { class: `tt-review-part review-${useStates(claim).reduce(worse, 'confirmed')}` }, `Records: ${n === 1 ? '1 record' : `${n} records`}${parts ? ` (${parts})` : ', not reviewed'}`),
+    );
+  },
+
+  // ✓ / ✗ for one record under the selected claim: does the value apply to this record?
+  useControls(attr, api) {
+    const v = verdictOf(attr, 'use');
+    const u = part(attr, 'use');
+    const ro = api.session.readOnly;
+    const note = u.state === 'outdated' ? h('span.use-note', { title: REVIEW_HELP.outdated }, '↻ changed') : u.latest?.comment ? h('span.use-note', { title: u.latest.comment }, `“${u.latest.comment}”`) : null;
+    return h(
+      'span.use-controls',
+      {},
+      note,
+      h(
+        'button.use-btn.use-yes',
+        {
+          type: 'button',
+          class: `use-btn use-yes${v === 'correct' ? ' on' : ''}`,
+          disabled: ro,
+          title: v === 'correct' ? `Confirmed by ${u.latest.by ?? 'someone'}. Click to undo` : 'Applies to this record',
+          on: { click: (e) => (e.stopPropagation(), setVerdicts(attr, api, [['use', v === 'correct' ? 'cleared' : 'correct']])) },
+        },
+        '✓',
+      ),
+      h(
+        'button.use-btn.use-no',
+        {
+          type: 'button',
+          class: `use-btn use-no${v === 'incorrect' ? ' on' : ''}`,
+          disabled: ro,
+          title: v === 'incorrect' ? `Marked wrong by ${u.latest.by ?? 'someone'}. Click to undo` : 'Does not apply to this record…',
+          on: {
+            click: (e) => {
+              e.stopPropagation();
+              if (v === 'incorrect') return setVerdicts(attr, api, [['use', 'cleared']]);
+              rejectPart(attr, api, 'use', e.currentTarget.closest('li'));
+            },
+          },
+        },
+        '✗',
+      ),
     );
   },
 
@@ -144,21 +325,23 @@ export const ACTIONS = [verdictAction];
 
 /** Keys the review screen itself uses; actions can't take them. */
 export const SCREEN_KEYS = [
-  { keys: ['↑', '↓'], name: 'previous / next attribute', bind: ['ArrowUp', 'ArrowDown', 'j', 'k'] },
-  { keys: ['M'], name: 'open the actions menu', bind: ['m'] },
-  { keys: ['Esc'], name: 'clear selection / close menu', bind: ['Escape'] },
-  { keys: ['+', '−', '0'], name: 'zoom in / out / fit', bind: ['+', '=', '-', '0'] },
+  { keys: ['V'], name: 'switch view', bind: ['v'] },
+  { keys: ['↑', '↓'], name: 'previous / next', bind: ['ArrowUp', 'ArrowDown', 'j', 'k'] },
+  { keys: ['M'], name: 'actions menu', bind: ['m'] },
+  { keys: ['Esc'], name: 'deselect', bind: ['Escape'] },
+  { keys: ['+', '−', '0'], name: 'zoom', bind: ['+', '=', '-', '0'] },
 ];
 
-/** Every action menu item, flattened, with its action (registry order = menu order). */
-export const MENU_ITEMS = ACTIONS.flatMap((action) => (action.items ?? []).map((item) => ({ ...item, action: action.id })));
+const flatten = (list) => ACTIONS.flatMap((action) => (action[list] ?? []).map((item) => ({ ...item, action: action.id })));
+/** Every menu item per view, flattened, with its action (registry order = menu order). */
+export const MENU_ITEMS = { record: flatten('items'), source: flatten('claimItems') };
 
 // Catch shortcut clashes as soon as a new action is registered.
-{
+for (const [view, items] of Object.entries(MENU_ITEMS)) {
   const taken = new Set(SCREEN_KEYS.flatMap((k) => k.bind));
-  for (const item of MENU_ITEMS) {
+  for (const item of items) {
     if (!item.key) continue;
-    if (taken.has(item.key)) console.error(`ai-extractor: shortcut "${item.key}" of "${item.name}" is already taken`);
+    if (taken.has(item.key)) console.error(`ai-extractor: shortcut "${item.key}" of "${item.name}" (${view} view) is already taken`);
     taken.add(item.key);
   }
 }

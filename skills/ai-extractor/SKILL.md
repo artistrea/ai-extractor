@@ -14,18 +14,23 @@ line by line.
 
 ## Human review is human-only
 
-In the viewer, a person marks each attribute *correct* or *incorrect*. Those verdicts are recorded in
-`extractions/<slug>/audit.jsonl`. **You never review, and you never record or change verdicts.**
+In the viewer, a person reviews each **claim** (is the value correctly read?) and each **use** (does it apply
+to this record?). Those verdicts are recorded in `extractions/<slug>/audit.jsonl`. **You never review, and
+you never record or change verdicts.**
 - Never write, edit, delete, reorder or "repair" `audit.jsonl`, and never POST to the viewer's
   `/api/reviews/<slug>/events` endpoint (with curl, a script, a browser tool or anything else), even if the
   user asks you to "approve everything" or "mark these as checked". Tell them the review has to be done by a
   person in the viewer. If `validate` reports a problem in `audit.jsonl`, tell the user and leave the file alone.
-- Never describe your own output as reviewed, confirmed or approved. Statuses like `verified` only mean
+- Never describe your own output as reviewed, confirmed or approved. Statuses like `literal` only mean
   the citation checks passed.
-- You may *read* verdicts. `validate` prints `HUMAN … marked incorrect by …: <comment>` for attributes a
-  person rejected (also in `validate --json` under `rejected`). Fix those by re-reading the page. You may
-  write or rewrite attributes freely: every change to an attribute (value, sources, note, its field or its
-  record) invalidates earlier verdicts on it, so the person reviews the new version.
+- You may *read* verdicts. `validate` prints `HUMAN …` lines (also in `validate --json` under `rejected`):
+  - `HUMAN  claim "<id>" (…, used by …): value marked incorrect by …: <comment>`: the value is wrong. Re-read the
+    page and fix the claim (every record using it gets the fix).
+  - `HUMAN  <record> / <field> (…): claim "<id>" marked wrong for this record by …: <comment>`: the value may be
+    right, but this record should not use it. Point the record at the right claim (create one if needed).
+- You may write or rewrite claims and records freely. Changing how a claim is read (value, note, sources, the
+  contexts it cites, its field) sends the claim back for review. Changing a record or which cell it points at
+  sends that record's use back for review. Renaming a claim without changing it keeps its verdicts.
 
 ## 0. Locate the tool
 
@@ -90,6 +95,10 @@ line and x position. Read the surrounding page file before relying on a hit.
 - Cover what the user asked for, plus closely related values the document gives. When a
   requested value is not in the document, use `"status": "not_found"` and a `note`
   saying what you looked for and what exists instead. Never invent a value.
+- Use `"status": "not_applicable"` only when **the document says** the value does not apply to that
+  record: an `n.a.` / `–` cell, or a sentence saying so. Cite it as the value source. If you only infer that
+  it does not apply (e.g. "this table only describes macro cells, so small-cell density can't apply"), that
+  is your reasoning, not the document's: use `not_found` with a note giving the reasoning.
 
 A field is `{ "id", "name", "description"?, "unit"?, "schema" }`. `schema` is any JSON Schema for the
 **non-null** value (null is only for `not_found` / `not_applicable`, the validator handles that).
@@ -132,10 +141,19 @@ Rules:
 
 ## 4. Write `extractions/<slug>/extraction.json`
 
-Format (full schema: `<skill-base-dir>/../../schema/extraction.schema.json`):
+The file has three layers (format 2; full schema: `<skill-base-dir>/../../schema/extraction.schema.json`):
+
+- **`contexts`**: the labels that make a value checkable, each cited **once**: a table title, its row
+  labels and column headers, footnotes, definitions. Give them readable ids and, for tables, `kind`
+  (`table` / `row` / `column`) and `in` (the table a row or column belongs to).
+- **`claims`**: one typed value for one field, with the words it was read from (role `value`, inline) and
+  the contexts that locate it (`{ "context": "<id>" }`). A claim is what a human reviews.
+- **`records`**: what each record is (`sources`: its column header, band…, context role only) and
+  `values`, mapping **every** field id to a claim id.
 
 ```json
 {
+  "format": 2,
   "title": "…",
   "prompt": "<the user's request, verbatim>",
   "createdAt": "<ISO timestamp>",
@@ -145,40 +163,66 @@ Format (full schema: `<skill-base-dir>/../../schema/extraction.schema.json`):
     { "id": "antenna_height", "name": "BS antenna height", "unit": "m", "schema": { "type": "number", "minimum": 0 } },
     { "id": "downtilt", "name": "Downtilt", "unit": "deg", "schema": { "type": "number" } }
   ],
+  "contexts": [
+    { "id": "t3", "kind": "table", "words": "p11:1-9", "quote": "TABLE 3 Deployment-related parameters for bands between 1 and 3 GHz" },
+    { "id": "t3.col.suburban", "kind": "column", "in": "t3", "words": ["p11:19", "p11:25"], "quote": "Macro suburban" },
+    { "id": "t3.row.height", "kind": "row", "in": "t3", "words": "p11:162-163", "quote": "Antenna height" },
+    { "id": "t3.row.downtilt", "kind": "row", "in": "t3", "words": "p11:200", "quote": "Downtilt" }
+  ],
+  "claims": [
+    {
+      "id": "t3.height.suburban",
+      "field": "antenna_height",
+      "value": 30,
+      "sources": [
+        { "role": "value", "words": "p11:166-167", "quote": "30 m" },
+        { "context": "t3.row.height" },
+        { "context": "t3.col.suburban" }
+      ]
+    },
+    {
+      "id": "t3.downtilt.suburban",
+      "field": "downtilt",
+      "value": null,
+      "status": "not_applicable",
+      "sources": [{ "role": "value", "words": "p11:204", "quote": "n.a." }, { "context": "t3.row.downtilt" }, { "context": "t3.col.suburban" }]
+    }
+  ],
   "records": [
     {
       "id": "1_2ghz-macro-suburban",
       "group": "1–2 GHz (Table 3)",
       "label": "Macro suburban",
-      "attributes": [
-        {
-          "id": "antenna_height",
-          "value": 30,
-          "sources": [
-            { "role": "value", "words": "p11:166-167", "quote": "30 m" },
-            { "role": "context", "words": "p11:162-163", "quote": "Antenna height", "label": "row" },
-            { "role": "context", "words": ["p11:19", "p11:25"], "quote": "Macro suburban", "label": "column" }
-          ]
-        },
-        {
-          "id": "downtilt",
-          "value": null,
-          "status": "not_applicable",
-          "sources": [{ "role": "value", "words": "p11:204", "quote": "n.a." }]
-        }
-      ]
+      "sources": [{ "context": "t3.col.suburban" }, { "role": "context", "words": "p11:5-8", "quote": "1 and 3 GHz", "label": "band" }],
+      "values": { "antenna_height": "t3.height.suburban", "downtilt": "t3.downtilt.suburban" }
     }
   ]
 }
 ```
 
+Sharing rules (checked by `validate`):
+
+- **If several records take a field from the same words with the same reading, they must point at one
+  claim.** Typical cases: merged cells, a table that covers two bands, document-wide values (Table 1 specs,
+  protection criteria). Two claims with the same field, value words and value are an error, **even if their
+  notes differ**: a caveat that applies to only some records (e.g. a table note that only concerns one column)
+  goes into the single claim's note ("NOTE 1 applies to macro rural only"), not into a second claim.
+- **Only when records take different values from the same words** (one word like `5/10` where record A
+  takes 5 and record B takes 10) write one claim per value, each with a `note` saying which part it takes and
+  why. If the parts are separate words, cite each part's own words instead.
+- A claim cites the contexts of *every* record that uses it (e.g. both column headers of a merged cell).
+- When a table continues on the next page with its headers repeated, cite the header copy on the same page as
+  the value (declare one context per copy).
+- Unused claims and contexts are reported as warnings. Remove them.
+
 Citation rules:
 
-1. **`role: "value"`** is the exact words the value comes from (yellow marker plus arrow in the viewer).
-   **`role: "context"`** is whatever lets a reviewer confirm it is the right cell: the row label, the
-   column header, a footnote, a table title. For table values, always cite the row label and the column header.
+1. **`role: "value"`** is the exact words the value comes from (yellow marker plus arrow in the viewer),
+   always inline on the claim. **Context** is whatever lets a reviewer confirm it is the right cell: the row
+   label, the column header, a footnote, a table title. For table values, always cite the row label and the
+   column header (as `{ "context": id }` references; inline `role: "context"` sources also work).
 2. **`quote`** must be exactly the text at the cited words (spacing, case and dash style may differ).
-   It is checked. It catches wrong IDs.
+   It is checked. It catches wrong IDs. A context with a wrong quote flags every claim that cites it.
 3. Use an array of refs for words that are not contiguous, e.g. a header split over lines:
    `["p12:13", "p12:19"]`.
 4. **`value`**: typed per its field (see step 3). The validator checks it against the field's schema, and checks that
@@ -186,17 +230,26 @@ Citation rules:
    members and reference parts each count).
 5. **`note`**: explain any logic, formula, mapping, unit conversion, or choice between alternatives.
    The reviewer sees it on hover.
-6. **`derived: true`** (requires a `note`): use it when interpretation was needed even though the value
-   appears literally. Examples: picking one entry of "43/46/46 dBm" by position, mapping a "macro/micro"
-   class onto a deployment scenario, or assuming that one value applies to several bandwidths. If the
-   value does not appear literally (e.g. a computed or converted number), a `note` is mandatory and
-   the status becomes `derived` automatically.
-7. A value shared by several records (merged cells, document-wide tables) is cited in each record
-   with the same words. That is expected.
+6. Say how you got the value when it isn't a plain read. Both flags need a `note`; set at most one:
+   - **`"interpreted": true`**: judgement was needed even though the value appears literally. Examples:
+     picking one entry of "43/46/46 dBm" by position, mapping a "macro/micro" class onto a deployment
+     scenario, or assuming that one value applies to several bandwidths. A value that does **not** appear
+     literally and has a note (rewording such as `"Single sector"` → `1` or `±45` → `[-45, 45]`) is
+     `interpreted` without the flag.
+   - **`"computed": true`**: the value was calculated from cited numbers (arithmetic, unit conversion such as
+     46 dBm → 39.8 W) with no other judgement. Give the formula in the note. If any choice went into it
+     (which cell, which case applies), use `interpreted` instead.
+7. A `not_found` / `not_applicable` value is a claim too (`"value": null`), shared like any other.
+
+An extraction in the old format (records with `attributes`) is rejected by `validate`; convert it with
+`$AIX migrate <slug>`. The generated ids (`ctx-p12-13`, `antenna_height.<record>`) work as they are.
 
 For large extractions, it is fine to write a small throwaway script that assembles
-`extraction.json` from word IDs you have read. Every ID must still come from your own reading
-of the page files, and every `quote` must be the text you read there.
+`extraction.json` from word IDs you have read. Build it **per cell, not per record**: create each claim once
+(one helper per table that emits its contexts and one claim per cell), then have each record pick claim ids.
+Building values record by record makes a copy of every shared cell, which `validate` rejects as duplicate
+claims. Every ID must still come from your own reading of the page files, and every `quote` must be the text
+you read there.
 
 ## 5. Add cross-field checks
 
@@ -220,8 +273,8 @@ between values often can. Add a top-level `"checks"` array to `extraction.json`:
   and object properties (`pattern_params.ka`). They must be numeric. Lists can't be used.
 - Operators: `+ - * / ^`, `== != < <= > >=`, `and or not`, and parentheses. Functions: `db(x)` = 10·log10(x),
   `lin(x)` = 10^(x/10), `log10 ln sqrt abs min max round`, and `na(field)` / `missing(field)` for status tests.
-- If a value in a check is null, n/a or flagged, the check is `skipped`. If a check fails, every value
-  it uses becomes `flagged`, and `validate` fails.
+- If a value in a check is null, not applicable or flagged, the check is `skipped`. If a check fails, every claim
+  whose value it uses becomes `flagged` (in every record sharing that claim), and `validate` fails.
 - Prefer relations the document states, and cite where it states them. Use `when` for special cases
   (e.g. small cells without feeder loss). Checks that only record your own assumptions are fine too.
   Say so in the `note`.
@@ -232,17 +285,26 @@ between values often can. Add a top-level `"checks"` array to `extraction.json`:
 $AIX validate <slug>
 ```
 
-Statuses: `verified` (literal match), `derived` (citations OK, logic needs human review),
-`flagged` (broken citation, quote mismatch, value fails its schema, value not in the cited text without a note,
-or a failing check), `not_found`, `not_applicable`. Structural errors include undeclared fields, a record
-missing a field, invalid field schemas or units, and invalid checks. **Fix every `flagged` item and every
+Statuses belong to claims; a record's values inherit them. All but the last two are computed by `validate`:
+
+| Status | Meaning |
+|---|---|
+| `literal` | The value appears literally in the cited words and every citation matches the PDF. |
+| `interpreted` | Citations match, but getting the value took judgement (`"interpreted": true`, or a value not in the text explained by a note). The reviewer checks the note's reasoning. |
+| `computed` | Citations match and the value was calculated from them (`"computed": true`). The reviewer checks the formula. |
+| `flagged` | Something is wrong: broken citation, quote mismatch, value fails its schema, value not in the cited text without a note, a flag without a note, or a failing check. `validate` fails while any value is flagged. |
+| `not_found` (declared) | You looked and did not find the value. Needs a note saying what you looked for. |
+| `not_applicable` (declared) | The document says it does not apply to this record. Cite where (see section 3). |
+
+Structural errors include undeclared fields, a record missing a field, unknown claim/context ids, duplicate
+claims, claims taking different values from the same words without notes, invalid field schemas or units, and invalid checks. **Fix every `flagged` item and every
 structural error**, then re-run until it reports "Validation passed". Do not "fix" a mismatch by editing the
 quote to whatever the tool says without re-reading the page: a mismatch usually means you cited the wrong cell.
 
 **Never make an error go away by removing or weakening a sanity check, unless a human explicitly tells
 you to.** That includes deleting or loosening a check, raising a `tolerance`, adding a `when` to dodge a
 record, widening a schema (`minimum`/`maximum`, `enum` values, a looser `type`), and marking a value
-`not_found` / `not_applicable` or `derived` to skip it. A failing check means a wrong value, a wrong
+`not_found` / `not_applicable`, `interpreted` or `computed` to skip it. A failing check means a wrong value, a wrong
 citation or a wrong formula. Find out which by re-reading the page. If the check itself turns out to be
 wrong (the document really does contradict it), leave it in place, report the conflict to the user with the
 evidence, and let them decide.
@@ -250,15 +312,16 @@ evidence, and let them decide.
 ## 7. Hand over
 
 Tell the user:
-- the slug and the summary line (records, attributes, verified/derived/not found),
-- the main judgement calls (what is `derived` and why, notable `not_found` items),
+- the slug and the summary line (records, attributes, claims and how many are shared, literal/interpreted/computed/not found/not applicable),
+- the main judgement calls (what is `interpreted` and why, notable `not_found` items),
 - the checks summary (pass / fail / skipped) and any conflict between a check and the document,
-- if you changed an extraction that already had verdicts: which attributes you changed (they now show as
+- if you changed an extraction that already had verdicts: which claims and record links you changed (they now show as
   "changed" in the viewer and need a person to review them again), and which rejected ones you fixed,
 - how to use the data: `ai-extractor export <slug> [--format csv|schema]` (typed JSON by default;
   `schema` gives a JSON Schema of that JSON, for generating pydantic/TypeScript types; also the
   JSON/CSV/Schema buttons in the viewer),
 - how to review it: `node <skill-base-dir>/../../bin/ai-extractor.js serve` from the project
-  directory (or `npx ai-extractor serve`). It opens http://127.0.0.1:4317/, where they mark each
-  attribute ✓/✗ (keys `y`/`n`, filter "needs review"). Do not start a long-running server yourself
+  directory (or `npx ai-extractor serve`). It opens http://127.0.0.1:4317/. The default *by source* view lists
+  each value once with the records using it (`y` / `n` on the value, ✓/✗ per record, `a` for all); `V` switches
+  to the *by record* view. Filter "needs review". Do not start a long-running server yourself
   unless the user asks.
