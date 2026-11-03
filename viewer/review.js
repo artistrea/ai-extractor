@@ -358,7 +358,8 @@ function renderRecordBody(ctx) {
     filterBar(ctx, r.attributes),
     shortcutHelp(ctx),
   );
-  body.append(sticky, r.description ? h('p.record-desc', {}, r.description) : null);
+  body.append(sticky);
+  if (r.description) body.append(h('p.record-desc', {}, r.description));
   reserveStickySpace(ctx, sticky);
   const list = h('ol.attrs');
   r.attributes.forEach((a, i) => {
