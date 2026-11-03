@@ -38,19 +38,22 @@ or change a verdict.
 
 ## 0. Locate the tool
 
-The CLI is at `<base directory of this skill>/../../bin/ai-extractor.js`. Define it once and use it in
-every step:
+The CLI is at `<repo>/bin/ai-extractor.js`, where `<repo>` is two levels above the skill's *real*
+directory (the skill folder may be a symlink, e.g. `~/.claude/skills/ai-extractor`, so resolve it first;
+Node does not follow symlinks for `..`). Define it once and use it in every step:
 
 ```bash
-AIX="node <skill-base-dir>/../../bin/ai-extractor.js"
+AIX_REPO="$(cd "$(realpath <skill-base-dir>)/../.." && pwd)"
+AIX="node $AIX_REPO/bin/ai-extractor.js"
 ```
 
+- If `ai-extractor` is on the PATH (`command -v ai-extractor`, e.g. after `npm link`), `AIX=ai-extractor`
+  works too.
 - If `node` is missing, run `source ~/.nvm/nvm.sh` first (Node ≥ 20 is required).
-- If `<skill-base-dir>/../../node_modules/pdfjs-dist` is missing, run `npm install --omit=dev` once in
-  `<skill-base-dir>/../..`.
+- If `$AIX_REPO/node_modules/pdfjs-dist` is missing, run `npm install --omit=dev` once in `$AIX_REPO`.
 - If the project has `ai-extractor` as a dependency, `npx ai-extractor` works too.
 - If Node can't be used but Docker can, run the same CLI from the image (`docker image ls ai-extractor`
-  shows whether it exists; otherwise `docker build -t ai-extractor <skill-base-dir>/../..`). Mount the
+  shows whether it exists; otherwise `docker build -t ai-extractor $AIX_REPO`). Mount the
   project, so a local PDF you pass to `prepare` must be inside it:
 
   ```bash
@@ -113,7 +116,7 @@ surrounding page file before you rely on a hit.
 A field is `{ "id", "name", "description"?, "unit"?, "schema" }`. `schema` describes the non-null value;
 null is reserved for `not_found` / `not_applicable`, and the validator handles it. Ajv validates schemas
 in strict mode, so a misspelt keyword such as `minimun` is an error. The package ships three shared
-definitions in `<skill-base-dir>/../../schema/defs.schema.json`: `ai-extractor:range`,
+definitions in `$AIX_REPO/schema/defs.schema.json`: `ai-extractor:range`,
 `ai-extractor:integer-range` and `ai-extractor:reference`.
 
 | Document says | Field (`unit` + `schema`) | Value |
@@ -153,7 +156,7 @@ Rules:
 
 ## 4. Write `extractions/<slug>/extraction.json`
 
-The file has three layers (full schema in `<skill-base-dir>/../../schema/extraction.schema.json`):
+The file has three layers (full schema in `$AIX_REPO/schema/extraction.schema.json`):
 
 - `contexts`: the labels that make a value checkable, each cited once. These are table titles, row labels,
   column headers, footnotes and definitions. Give them readable ids. For tables, add `kind` (`table`,
@@ -334,7 +337,7 @@ Tell the user:
 - how to use the data: `ai-extractor export <slug> [--format csv|schema]` gives typed JSON by default, and
   `schema` gives a JSON Schema of that JSON for generating pydantic or TypeScript types. The viewer also
   has JSON, CSV and Schema buttons;
-- how to review it: run `node <skill-base-dir>/../../bin/ai-extractor.js serve` (or `npx ai-extractor serve`)
+- how to review it: run `ai-extractor serve` if it is on the PATH, otherwise `node <$AIX_REPO expanded>/bin/ai-extractor.js serve`
   from the project directory, which opens http://127.0.0.1:4317/. Without Node, reviewers can use Docker
   from the project directory: `docker run --rm -p 127.0.0.1:4317:4317 -v "$PWD/extractions:/extractions"
   -e AI_EXTRACTOR_REVIEWER="<their name>" --user "$(id -u):$(id -g)" ai-extractor`, then open
