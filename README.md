@@ -113,6 +113,37 @@ Planned, not built yet:
 - **Ask an agent from the browser.** A per-attribute chat/request popup ("this is the wrong column") that
   becomes an event the agent picks up. The agent edits `extraction.json`, and the human re-reviews.
 - **Editing in the viewer.** Corrections made by a human, recorded as events.
+- **Several PDFs in one extraction.** One extraction can cite more than one PDF, so citations, markers and
+  the viewer need to know which document each word belongs to. When a value is a reference to another
+  document that is also part of the extraction (see above), the reference field can hold a *resolved*
+  reference: the value read from the other PDF, with its own citations, plus the reference that led there.
+- **Reuse reviewed readings across extractions.** Extractions that cite the same PDF share the claims a
+  human already confirmed (the value was read right from those words), so they aren't reviewed again. Only
+  the claim side carries over. Whether a record should use that claim still gets reviewed in each extraction.
+- **Document search (RAG).** Given what the user wants to extract, score which documents in a collection
+  are likely to be useful, and automatically check each candidate to confirm whether it is.
+- **Local low-cost model.** Use a small language model running locally for data extraction, for the RAG
+  search above, and for traversing documents (and the documents they reference) to find the useful ones.
+- **Better UI.** General polish of the viewer's layout and usability, including:
+  - A **⋯** menu action, shortcut `D`, that shows/hides the selected row's full field popup from the keyboard.
+  - When marking a value incorrect, the reviewer can also enter the correct value, not just a comment
+    (recorded as an event, like **Editing in the viewer** above).
+  - Move the marker legend from the end of the scroll to an overlay at the bottom left of the PDF, with a
+    semi-transparent background.
+  - For attributes in the *changed* state, show exactly what changed between the reviewed version and the
+    current one (value, citations, note, status).
+- **Caller-chosen locations.** Let the caller say where extraction files are written (`prepare`, `validate`)
+  and where they are read from (`serve`, `export`, `list`…), separately and per call, from both the CLI and
+  the library API. Today one root (`--dir` / `$AI_EXTRACTOR_DIR` / `./extractions`) does both.
+- **Embeddable viewer.** Make the UI usable as a component in other projects, with well-defined component
+  interfaces (data in, review events out) and TypeScript definitions for them.
+- **Remove the current versioning and migration.** The project is still v0 with no users, so incompatible
+  changes don't need a new format version or a migration path. Drop `format: 2`, the format-1 rejection,
+  `ai-extractor migrate` (`src/migrate.js`) and the `derived` → `interpreted` compatibility in the claim
+  fingerprint, and change the format in place until v1.
+- **Versioned extractions and chained migrations (from v1).** Every extraction has an explicit version
+  field. Until the project has git tags or another explicit versioning scheme, its value is always `0`.
+  After that, `migrate` reads it and applies the steps from that version to the current one.
 - Typed export filtered by review state (e.g. only `confirmed` values), cross-record checks, a shared check
   library, and a pydantic export of checks.
 
