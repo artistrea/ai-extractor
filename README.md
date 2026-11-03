@@ -3,7 +3,7 @@
 This project is meant to solve 1 thing, and 1 thing only.
 
 When sourcing structured data from documents (pdf only, at least for now),
-it must be easy to audit and verify whether the data is correctly sourced by someone else.
+it must be easy to audit and verify whether the data is correctly sourced.
 
 ## Install
 
