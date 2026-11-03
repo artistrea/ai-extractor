@@ -1,5 +1,5 @@
 // `validate`: resolve the AI's word-ID citations into page boxes and check them.
-// extraction.json format 2: contexts + claims (reviewed once) + records (field → claim).
+// extraction.json: contexts + claims (reviewed once) + records (field → claim).
 //
 // Nothing the AI writes is trusted for positioning: it only names word IDs, and
 // the boxes come from words.json. The validator then checks that
@@ -18,7 +18,6 @@ import { literalParts } from './types.js';
 import { compileField, checkFieldValue } from './schema.js';
 import { compileChecks, runChecks, describeCheck, CHECK_STATUSES } from './checks.js';
 import { claimFingerprint, useFingerprint, applyAudit, readAudit, canonicalJson } from './audit.js';
-import { FORMAT, wordKeys } from './migrate.js';
 
 export const REVIEW_VERSION = 4;
 export const ROLES = ['value', 'context'];
@@ -28,6 +27,26 @@ export const DECLARABLE = ['not_found', 'not_applicable'];
 export const CONTEXT_KEYS = ['id', 'words', 'quote', 'kind', 'label', 'in'];
 export const CLAIM_KEYS = ['id', 'field', 'value', 'note', 'interpreted', 'computed', 'status', 'unit', 'sources'];
 export const RECORD_KEYS = ['id', 'label', 'group', 'description', 'sources', 'values'];
+
+/** Expand single-page word refs syntactically ("p3:4-6" → p3:4, p3:5, p3:6), so equal spans compare equal. */
+export function wordKeys(words) {
+  const list = Array.isArray(words) ? words : [words];
+  const out = [];
+  for (const ref of list) {
+    const m = /^\s*p(\d+):(\d+)(?:\s*-\s*(?:p(\d+):)?(\d+))?\s*$/i.exec(String(ref));
+    if (!m) {
+      out.push(String(ref).trim());
+      continue;
+    }
+    const page = Number(m[1]);
+    const from = Number(m[2]);
+    const toPage = m[3] ? Number(m[3]) : page;
+    const to = m[4] !== undefined ? Number(m[4]) : from;
+    if (toPage !== page || to < from || to - from > 2000) out.push(String(ref).replace(/\s+/g, ''));
+    else for (let i = from; i <= to; i++) out.push(`p${page}:${i}`);
+  }
+  return [...new Set(out)].sort();
+}
 
 /**
  * Parse a citation like "p9:233", "p9:233-240" or "p9:233-p10:4".
@@ -98,7 +117,7 @@ function quoteMatches(quote, actual) {
  * Build a review from words.json + extraction.json contents (pure, no I/O).
  * `events` = the human review log (audit.jsonl), folded into each attribute's `review`.
  *
- * extraction.json format 2: contexts (cited labels) → claims (one value for one field, with citations)
+ * extraction.json: contexts (cited labels) → claims (one value for one field, with citations)
  * → records (field → claim). Each record's `attributes` in the review are derived from its claims.
  * @returns {{ review: object, errors: string[] }} errors = structural problems with the extraction file
  */
@@ -107,17 +126,6 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
   const warnings = [];
   if (!isObj(extraction)) {
     return { review: null, errors: ['extraction.json must contain a JSON object'] };
-  }
-  if (extraction.format !== FORMAT) {
-    const v1 = Array.isArray(extraction.records) && extraction.records.some((r) => Array.isArray(r?.attributes));
-    return {
-      review: null,
-      errors: [
-        v1
-          ? 'extraction.json is in format 1 (records → attributes); convert it with "ai-extractor migrate <slug>"'
-          : `extraction.json needs "format": ${FORMAT} (contexts, claims, records)`,
-      ],
-    };
   }
   for (const k of ['contexts', 'claims', 'records']) {
     if (extraction[k] !== undefined && !Array.isArray(extraction[k])) errors.push(`"${k}" must be an array`);
@@ -227,8 +235,7 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
       errors.push(`${where}: duplicate claim id "${c.id}"`);
       return;
     }
-    if ('derived' in c) errors.push(`${cw}: "derived" was renamed to "interpreted" (run "ai-extractor migrate <slug>")`);
-    unknownKeys(Object.fromEntries(Object.entries(c).filter(([k]) => k !== 'derived')), CLAIM_KEYS, cw, errors);
+    unknownKeys(c, CLAIM_KEYS, cw, errors);
     const field = fieldMap.get(c.field);
     if (fieldMap.size && !field) errors.push(`${cw}: "field" ${JSON.stringify(c.field)} is not declared in "fields"`);
     const out = reviewClaim(c, field, cw, errors, expand);
@@ -336,9 +343,7 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
   // Fingerprints: one per claim (what was read), one per use (which record takes which cell).
   const citedContexts = (sources) => arr(sources).filter((s) => isObj(s) && 'context' in s).map((s) => contexts.get(s.context)?.raw ?? null);
   for (const c of claims.values()) {
-    // `interpreted` was called `derived` until 2026-11-02; fingerprint it under the old key so verdicts survive.
-    const { id: _id, interpreted, ...rest } = c.raw;
-    const body = interpreted === undefined ? rest : { ...rest, derived: interpreted };
+    const { id: _id, ...body } = c.raw;
     c.fingerprint = claimFingerprint({ documentSha256: docSha, field: rawFields.get(c.field), claim: body, contexts: citedContexts(c.raw.sources) });
     const { sources: _s, ...reading } = body;
     c.location = {
@@ -403,7 +408,6 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
 
   const review = {
     version: REVIEW_VERSION,
-    format: FORMAT,
     document: wordsDoc.document,
     pages: wordsDoc.pages.map((p) => ({ page: p.page, view: p.view, rotate: p.rotate, width: p.width, height: p.height })),
     title: extraction.title ?? wordsDoc.document.title,

@@ -1,7 +1,7 @@
-// Format 2: contexts + shared claims + records (field → claim), and the format-1 migrator.
+// extraction.json: contexts + shared claims + records (field → claim).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildReview, claimFingerprint, migrateExtraction, renameKeys, wordKeys, exportData, exportSchema } from '../src/index.js';
+import { buildReview, claimFingerprint, wordKeys, exportData, exportSchema } from '../src/index.js';
 
 // A tiny words.json, one word per token on one line (word i at x = 10*i):
 //   0:Table 1:1 2:Rural 3:Urban 4:Height 5:30 6:m 7:Power 8:46 9:43 10:Note 11:applies 12:16
@@ -18,10 +18,9 @@ const FIELDS = [
   { id: 'power', name: 'Power', unit: 'dBm', schema: { type: 'number' } },
 ];
 
-/** A format-2 extraction: table 1 with Rural/Urban columns; both share the height cell, power differs. */
+/** An extraction: table 1 with Rural/Urban columns; both share the height cell, power differs. */
 function doc(patch = (d) => d) {
   const d = {
-    format: 2,
     title: 'Demo',
     fields: structuredClone(FIELDS),
     contexts: [
@@ -48,11 +47,10 @@ const attr = (review, record, field) => review.records.find((r) => r.id === reco
 
 // ------------------------------------------------------------------ validation
 
-test('a valid format-2 extraction: claims are shared, records derive their attributes from them', () => {
+test('a valid extraction: claims are shared, records derive their attributes from them', () => {
   const { review, errors } = build(doc());
   assert.deepEqual(errors, []);
   assert.deepEqual(review.warnings, []);
-  assert.equal(review.format, 2);
   assert.equal(review.summary.attributes, 4);
   assert.equal(review.summary.literal, 4);
   assert.deepEqual(
@@ -76,10 +74,9 @@ test('a valid format-2 extraction: claims are shared, records derive their attri
   assert.equal(review.contexts.find((c) => c.id === 't1.rural').in, 't1');
 });
 
-test('format 1 is rejected with a pointer to migrate', () => {
-  const { review, errors } = build({ fields: FIELDS, records: [{ id: 'r', label: 'R', attributes: [] }] });
-  assert.equal(review, null);
-  assert.match(errors[0], /format 1.*ai-extractor migrate/);
+test('records → attributes (the old shape) is a structural error', () => {
+  const { errors } = build({ fields: FIELDS, records: [{ id: 'r', label: 'R', attributes: [] }] });
+  assert.ok(errors.some((e) => /records\[0\] \("r"\): unknown key "attributes"/.test(e)), errors.join('\n'));
 });
 
 test('identical claims must be merged', () => {
@@ -183,8 +180,6 @@ test('export traces every value to its claim', () => {
   assert.deepEqual(exportSchema(review).properties.records.items.required, ['id', 'label', 'values', 'status', 'claims']);
 });
 
-// ------------------------------------------------------------------ migration
-
 test('computed / interpreted: declared flags, notes required, mutually exclusive', () => {
   const withPower = (extra) =>
     doc((d) => {
@@ -203,94 +198,26 @@ test('computed / interpreted: declared flags, notes required, mutually exclusive
   assert.match(attr(review, 'rural', 'power').issues.join(' '), /"computed": true for a formula/);
 });
 
-test('"derived" is rejected in format 2; renameKeys converts it and keeps the claim fingerprint', () => {
-  const old = doc((d) => {
+test('"derived" is an unknown claim key; the claim fingerprint hashes the claim as written', () => {
+  const { errors } = build(doc((d) => {
     Object.assign(d.claims[1], { derived: true, note: 'picked by position' });
-  });
-  const { errors } = build(structuredClone(old));
-  assert.ok(errors.some((e) => /"derived" was renamed to "interpreted"/.test(e)), errors.join('\n'));
-  assert.ok(!errors.some((e) => /unknown key "derived"/.test(e)));
+  }));
+  assert.ok(errors.some((e) => /unknown key "derived"/.test(e)), errors.join('\n'));
 
-  const renamed = structuredClone(old);
-  assert.equal(renameKeys(renamed), 1);
-  assert.equal(renameKeys(renamed), 0);
-  assert.deepEqual(Object.keys(renamed.claims[1]), ['id', 'field', 'value', 'sources', 'interpreted', 'note']);
-  const { review, errors: e2 } = build(renamed);
+  const d = doc((x) => {
+    Object.assign(x.claims[1], { interpreted: true, note: 'picked by position' });
+  });
+  const { review, errors: e2 } = build(structuredClone(d));
   assert.deepEqual(e2, []);
   assert.equal(attr(review, 'rural', 'power').status, 'interpreted');
-
-  // The fingerprint the claim had before the rename (body with `derived`), so existing verdicts still match.
-  const { id: _id, ...body } = old.claims[1];
-  const ctx = (id) => old.contexts.find((c) => c.id === id);
-  const before = claimFingerprint({ documentSha256: 'sha', field: FIELDS[1], claim: body, contexts: [ctx('t1.power'), ctx('t1.rural')] });
-  assert.equal(review.claims.find((c) => c.id === 'power.rural').fingerprint, before);
+  const { id: _id, ...body } = d.claims[1];
+  const ctx = (id) => d.contexts.find((c) => c.id === id);
+  const expected = claimFingerprint({ documentSha256: 'sha', field: FIELDS[1], claim: body, contexts: [ctx('t1.power'), ctx('t1.rural')] });
+  assert.equal(review.claims.find((c) => c.id === 'power.rural').fingerprint, expected);
 });
 
 test('wordKeys expands single-page ranges so equal spans compare equal', () => {
   assert.deepEqual(wordKeys('p1:4-6'), ['p1:4', 'p1:5', 'p1:6']);
   assert.deepEqual(wordKeys(['p1:5', 'p1:4', 'p1:6', 'p1:5']), ['p1:4', 'p1:5', 'p1:6']);
   assert.deepEqual(wordKeys('p1:9-p2:3'), ['p1:9-p2:3']);
-});
-
-test('migrate merges identical attributes into claims and deduplicates contexts', () => {
-  const C = (token, label) => ({ role: 'context', words: ref(token), quote: token, label });
-  const v1 = {
-    title: 'Demo',
-    prompt: 'p',
-    fields: FIELDS,
-    checks: [{ id: 'c', expr: 'power > 0' }],
-    records: [
-      {
-        id: 'rural',
-        label: 'Rural',
-        group: 'Table 1',
-        attributes: [
-          { id: 'height', name: 'old', value: 30, sources: [{ words: 'p1:5-6', quote: '30 m' }, C('Height', 'row'), C('Rural', 'column')] },
-          { id: 'power', value: 46, sources: [{ words: ref('46'), quote: '46' }, C('Power', 'row'), C('Rural', 'column')] },
-          { id: 'power', value: 1, sources: [] },
-        ],
-      },
-      {
-        id: 'urban',
-        label: 'Urban',
-        attributes: [
-          { id: 'height', value: 30, sources: [{ words: ['p1:5', 'p1:6'], quote: '30 m' }, C('Height', 'row'), C('Urban', 'column')] },
-          { id: 'power', value: 43, sources: [{ words: ref('43'), quote: '43' }, C('Power', 'row'), C('Urban', 'column')] },
-        ],
-      },
-    ],
-  };
-  const { extraction, problems, stats } = migrateExtraction(v1);
-  assert.deepEqual(stats, { attributes: 5, claims: 3, contexts: 4 });
-  assert.deepEqual(problems, ['record "rural": duplicate attribute "power" dropped (kept the first one)']);
-  assert.equal(extraction.format, 2);
-  assert.deepEqual(extraction.checks, v1.checks);
-  assert.deepEqual(
-    extraction.contexts.map((c) => [c.id, c.kind]),
-    [
-      ['ctx-p1-4', 'row'],
-      ['ctx-p1-2', 'column'],
-      ['ctx-p1-7', 'row'],
-      ['ctx-p1-3', 'column'],
-    ],
-  );
-  const height = extraction.claims.find((c) => c.field === 'height');
-  assert.equal(height.id, 'height.rural');
-  assert.deepEqual(height.sources, [
-    { words: 'p1:5-6', quote: '30 m' },
-    { context: 'ctx-p1-4' },
-    { context: 'ctx-p1-2' },
-    { context: 'ctx-p1-3' },
-  ]);
-  assert.equal('name' in height, false, 'v1-only keys are dropped');
-  assert.deepEqual(extraction.records[1], { id: 'urban', label: 'Urban', values: { height: 'height.rural', power: 'power.urban' } });
-  assert.throws(() => migrateExtraction(extraction), /already in format 2/);
-
-  // The migrated file validates and gives the same per-record values as before.
-  const { review, errors } = build(extraction);
-  assert.deepEqual(errors, []);
-  assert.deepEqual(exportData(review).records.map((r) => r.values), [
-    { height: 30, power: 46 },
-    { height: 30, power: 43 },
-  ]);
 });

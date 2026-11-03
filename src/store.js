@@ -17,7 +17,6 @@ export const FILES = {
   words: 'words.json',
   textDir: 'text',
   extraction: 'extraction.json',
-  extractionV1: 'extraction.v1.json',
   review: 'review.json',
   audit: 'audit.jsonl',
 };

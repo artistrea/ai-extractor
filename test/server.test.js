@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fixturePdf } from './fixtures/make-pdf.js';
-import { prepare, startServer, migrateExtraction } from '../src/index.js';
+import { prepare, startServer } from '../src/index.js';
+import { fromAttributes } from './helpers/attributes.js';
 
 let tmp;
 let server;
@@ -19,7 +20,7 @@ before(async () => {
   await prepare({ source: pdf, slug: 'pending', root });
   await fs.writeFile(
     path.join(root, 'demo', 'extraction.json'),
-    JSON.stringify(migrateExtraction({ title: 'Demo', prompt: 'p', fields: [{ id: 'a', name: 'h', unit: 'm', schema: { type: 'number', minimum: 0 } }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] }).extraction),
+    JSON.stringify(fromAttributes({ title: 'Demo', prompt: 'p', fields: [{ id: 'a', name: 'h', unit: 'm', schema: { type: 'number', minimum: 0 } }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] })),
   );
   ({ server, url: base } = await startServer({ root, port: 0 }));
 });

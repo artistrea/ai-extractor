@@ -20,7 +20,6 @@ let roBase;
 // Records r1 and r2 share the height claim; each has its own power cell.
 const extraction = (patch) => {
   const d = {
-    format: 2,
     title: 'Demo',
     fields: [
       { id: 'a', name: 'Height', unit: 'm', schema: { type: 'number', minimum: 0 } },

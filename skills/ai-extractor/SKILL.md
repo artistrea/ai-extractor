@@ -150,7 +150,7 @@ Rules:
 
 ## 4. Write `extractions/<slug>/extraction.json`
 
-The file has three layers (format 2; full schema in `<skill-base-dir>/../../schema/extraction.schema.json`):
+The file has three layers (full schema in `<skill-base-dir>/../../schema/extraction.schema.json`):
 
 - `contexts`: the labels that make a value checkable, each cited once. These are table titles, row labels,
   column headers, footnotes and definitions. Give them readable ids. For tables, add `kind` (`table`,
@@ -162,7 +162,6 @@ The file has three layers (format 2; full schema in `<skill-base-dir>/../../sche
 
 ```json
 {
-  "format": 2,
   "title": "…",
   "prompt": "<the user's request, verbatim>",
   "createdAt": "<ISO timestamp>",
@@ -252,9 +251,6 @@ The file has three layers (format 2; full schema in `<skill-base-dir>/../../sche
      arithmetic or a unit conversion such as 46 dBm → 39.8 W. Give the formula in the note. If any choice
      went into it (which cell, which case applies), use `interpreted` instead.
 7. A `not_found` or `not_applicable` value is also a claim (`"value": null`) and is shared like any other.
-
-`validate` rejects the old format (records with `attributes`). Convert it with `$AIX migrate <slug>`; the
-generated ids (`ctx-p12-13`, `antenna_height.<record>`) are fine to keep.
 
 For large extractions you may write a throwaway script that assembles `extraction.json` from the word IDs
 you have read. Build it per cell, not per record: create each claim once (one helper per table that emits

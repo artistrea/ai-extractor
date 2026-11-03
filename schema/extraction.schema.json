@@ -2,19 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/artistreak/ai-extractor/schema/extraction.schema.json",
   "title": "ai-extractor extraction.json",
-  "description": "Written by the AI (format 2). Fields are declared once with a JSON Schema and unit. Contexts (table titles, row/column headers, notes) are cited once; claims give one typed value for one field with word-ID citations; records map every field to a claim, so records that take a value from the same cell share one claim. Positions are never written by the AI; `ai-extractor validate` resolves them, checks the quotes, checks every value against its field's JSON Schema (src/schema.js) and runs the cross-field \"checks\". Format-1 files (records → attributes) are converted with `ai-extractor migrate`.",
+  "description": "Written by the AI. Fields are declared once with a JSON Schema and unit. Contexts (table titles, row/column headers, notes) are cited once; claims give one typed value for one field with word-ID citations; records map every field to a claim, so records that take a value from the same cell share one claim. Positions are never written by the AI; `ai-extractor validate` resolves them, checks the quotes, checks every value against its field's JSON Schema (src/schema.js) and runs the cross-field \"checks\".",
   "type": "object",
   "required": [
-    "format",
     "fields",
     "claims",
     "records"
   ],
   "properties": {
-    "format": {
-      "const": 2,
-      "description": "Extraction file format. 2 = contexts + claims + records."
-    },
     "title": {
       "type": "string",
       "description": "Human title for this extraction (shown in the review list)."

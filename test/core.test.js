@@ -9,7 +9,6 @@ import {
   extractWords,
   validateExtraction,
   buildReview as buildV2,
-  migrateExtraction,
   parseRef,
   findText,
   numbersIn,
@@ -26,10 +25,10 @@ import {
   createAjv,
 } from '../src/index.js';
 import { openPdf } from '../src/pdf.js';
+import { fromAttributes } from './helpers/attributes.js';
 
-// Most fixtures are written per attribute (format 1) and converted, which also exercises the migrator.
-const v2 = (x) => migrateExtraction(x).extraction;
-const buildReview = (words, x, opts) => buildV2(words, v2(x), opts);
+// Most fixtures are written per attribute (shorthand) and grouped into claims by test/helpers/attributes.js.
+const buildReview = (words, x, opts) => buildV2(words, fromAttributes(x), opts);
 
 let tmp;
 let pdfPath;
@@ -227,10 +226,10 @@ test('interpreted: a value not in the cited text, with a note, is interpreted by
   assert.equal(attrs[0].status, 'interpreted');
 });
 
-test('interpreted flag (format-1 "derived") forces review even when the value is literal; requires a note', () => {
-  let { attrs } = review([{ id: 'x', name: 'nf', value: 5, derived: true, note: 'mapped macro → 5 dB', sources: [{ words: 'p1:13-15', quote: '5 dB (macro)' }] }]);
+test('interpreted flag forces review even when the value is literal; requires a note', () => {
+  let { attrs } = review([{ id: 'x', name: 'nf', value: 5, interpreted: true, note: 'mapped macro → 5 dB', sources: [{ words: 'p1:13-15', quote: '5 dB (macro)' }] }]);
   assert.equal(attrs[0].status, 'interpreted');
-  ({ attrs } = review([{ id: 'x', name: 'nf', value: 5, derived: true, sources: [{ words: 'p1:13-15', quote: '5 dB (macro)' }] }]));
+  ({ attrs } = review([{ id: 'x', name: 'nf', value: 5, interpreted: true, sources: [{ words: 'p1:13-15', quote: '5 dB (macro)' }] }]));
   assert.equal(attrs[0].status, 'flagged');
   assert.match(attrs[0].issues.join(' '), /"interpreted": true requires a "note"/);
 });
@@ -250,7 +249,6 @@ test('not_found and broken references', () => {
 
 test('structural errors are reported', () => {
   const { errors } = buildV2(wordsDoc, {
-    format: 2,
     fields: [{ id: 'x', name: 'n', schema: { type: 'number' } }],
     claims: [
       { id: 'c', field: 'x', value: 1, status: 'literal', sources: [] },
@@ -279,7 +277,7 @@ test('validateExtraction writes review.json and detects a swapped PDF', async ()
   const dir = path.join(root, SLUG);
   await fs.writeFile(
     path.join(dir, 'extraction.json'),
-    JSON.stringify(v2({ title: 'Fixture', fields: [{ id: 'a', name: 'h', unit: 'm', schema: { type: 'number' } }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] })),
+    JSON.stringify(fromAttributes({ title: 'Fixture', fields: [{ id: 'a', name: 'h', unit: 'm', schema: { type: 'number' } }], records: [{ id: 'r', label: 'R', attributes: [{ id: 'a', value: 30, sources: [{ words: 'p1:4-5', quote: '30 m' }] }] }] })),
   );
   const ok = await validateExtraction({ slug: SLUG, root });
   assert.deepEqual(ok.errors, []);

@@ -79,7 +79,6 @@ With Docker, use the `docker compose` or `docker run` command from [Install](#do
 | `prepare <pdf-or-url> [--slug s] [--title t] [--force]` | Copy the PDF into `extractions/<slug>/` and index every word |
 | `find <slug> <text> [--page n]` | Print citable refs (`p12:56-57`) for text |
 | `validate <slug> [--json]` | Check `extraction.json`, write `review.json`; exit 1 on problems. Also lists attributes a human marked incorrect |
-| `migrate <slug> [--force]` | Convert a format-1 `extraction.json` to format 2 (keeps `extraction.v1.json`; never touches `audit.jsonl`) |
 | `export <slug> [--format json\|csv\|schema] [--out f]` | Typed values per record (flagged values → `null`), or the JSON Schema of that export |
 | `list` | Extractions and their summaries |
 | `serve [--port 4317] [--no-open] [--reviewer name] [--read-only]` | Review viewer; people mark attributes correct/incorrect there |
@@ -192,12 +191,12 @@ PDF ──prepare──▶ words.json + text/page-NNN.txt      every word gets a
   validator compares it with the real words and checks that the value appears in them. A value that
   needed judgement must carry a `note`, which is shown on hover, and is marked `interpreted` (or
   `computed`, for a declared formula or unit conversion) for human review.
-- **Shared claims, not repeated values** (format 2). `extraction.json` holds *contexts* (table titles,
+- **Shared claims, not repeated values.** `extraction.json` holds *contexts* (table titles,
   row/column headers, notes, each cited once), *claims* (one value for one field, with its citations), and
   *records* that map every field to a claim. When several records take a value from the same cell, they
   point at the same claim. That's enforced: two claims with the same field, words and value are an error
   (even with different notes), and two claims taking *different* values from the same words both need a note.
-  In M.2292, 704 record values come from 319 claims. `ai-extractor migrate` converts format-1 files.
+  In M.2292, 704 record values come from 318 claims.
   Review by source/claim is planned in `docs/plans/2026-11-02-shared-claims.md`.
 - **Values are typed data, not strings.** Each field is declared once with a unit and a
   [JSON Schema](https://json-schema.org/) (draft 2020-12, validated with Ajv) for its value. Shared
@@ -224,7 +223,7 @@ PDF ──prepare──▶ words.json + text/page-NNN.txt      every word gets a
 Verdicts are tied to fingerprints (sha256 of canonical JSON), and only count while the fingerprint still matches.
 Otherwise the claim or use is `outdated`:
 
-- **Claim fingerprint:** the claim as written (value, status, note, `interpreted` / `computed`, sources; not its id; `interpreted` is hashed under its old name `derived`, so renaming kept verdicts), the
+- **Claim fingerprint:** the claim as written (value, status, note, `interpreted` / `computed`, sources; not its id), the
   contexts it cites, its field declaration (name, unit, schema), and the PDF's sha256. It does not include which
   records use it, so a new record using a confirmed claim doesn't reopen the claim. It only adds an unreviewed use.
 - **Use fingerprint:** the record (id, group, label, description, its own sources and their contexts), the field
@@ -305,10 +304,6 @@ Planned, not built yet:
   the library API. Today one root (`--dir` / `$AI_EXTRACTOR_DIR` / `./extractions`) does both.
 - **Embeddable viewer.** Make the UI usable as a component in other projects, with well-defined component
   interfaces (data in, review events out) and TypeScript definitions for them.
-- **Remove the current versioning and migration.** The project is still v0 with no users, so incompatible
-  changes don't need a new format version or a migration path. Drop `format: 2`, the format-1 rejection,
-  `ai-extractor migrate` (`src/migrate.js`) and the `derived` → `interpreted` compatibility in the claim
-  fingerprint, and change the format in place until v1.
 - **Versioned extractions and chained migrations (from v1).** Every extraction has an explicit version
   field. Until the project has git tags or another explicit versioning scheme, its value is always `0`.
   After that, `migrate` reads it and applies the steps from that version to the current one.
@@ -322,5 +317,5 @@ npm test          # node:test; builds fixture PDFs with known word positions (in
 node main.js      # viewer for ./extractions
 ```
 
-Layout: `src/` (words, prepare, validate, migrate (format 1 → 2), schema (Ajv), types (schema readers), expr + checks, audit (review log), export, find, server), `bin/` (CLI), `viewer/` (no build step; `actions.js` = per-attribute actions;
+Layout: `src/` (words, prepare, validate, schema (Ajv), types (schema readers), expr + checks, audit (review log), export, find, server), `bin/` (CLI), `viewer/` (no build step; `actions.js` = per-attribute actions;
 pdf.js is served from `node_modules`), `skills/ai-extractor/SKILL.md`, `schema/`, `test/`.

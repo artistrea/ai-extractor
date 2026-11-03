@@ -4,7 +4,6 @@ import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { prepare } from '../src/prepare.js';
 import { validateExtraction } from '../src/validate.js';
-import { migrateExtraction, renameKeys, FORMAT } from '../src/migrate.js';
 import { findText } from '../src/find.js';
 import { exportData, exportCsv, exportSchema } from '../src/export.js';
 import fs from 'node:fs/promises';
@@ -22,11 +21,6 @@ Usage:
       Check extraction.json citations against the PDF and write review.json.
       Exits 1 if anything is flagged or the file is malformed.
       Also lists claims (values) and record links a human reviewer marked incorrect (with their comment).
-  ai-extractor migrate <slug> [--force]
-      Convert a format-1 extraction.json (records → attributes) to format 2 (contexts, shared claims,
-      records → claims). Keeps the old file as extraction.v1.json (--force overwrites an existing backup).
-      On a format-2 file, applies key renames ("derived" → "interpreted"); verdicts are kept.
-      Never touches audit.jsonl. Generated claim/context ids can be renamed afterwards.
   ai-extractor export <slug> [--format json|csv|schema] [--out <file>]
       Typed values per record (fields declare a JSON Schema + unit). Flagged values are exported as null.
       --format schema: JSON Schema of the JSON export (for datamodel-code-generator, json-schema-to-typescript…).
@@ -116,36 +110,6 @@ async function main() {
       }
       const bad = errors.length > 0 || !review || review.summary.flagged > 0;
       return bad ? 1 : 0;
-    }
-    case 'migrate': {
-      const slug = args[0];
-      if (!slug) throw usage('migrate needs <slug>');
-      const dir = extractionDir(root, slug);
-      const file = path.join(dir, FILES.extraction);
-      const backup = path.join(dir, FILES.extractionV1);
-      const text = await fs.readFile(file, 'utf8');
-      const v1 = JSON.parse(text);
-      if (v1.format === FORMAT) {
-        const renamed = renameKeys(v1);
-        if (!renamed) {
-          console.log(`${slug}: already in format ${FORMAT}, nothing to rename`);
-          return 0;
-        }
-        await writeJson(file, v1);
-        console.log(`${slug}: renamed "derived" → "interpreted" in ${renamed} claims`);
-        const { review, errors } = await validateExtraction({ slug, root });
-        printValidation(slug, review, errors);
-        return errors.length || !review || review.summary.flagged ? 1 : 0;
-      }
-      if ((await exists(backup)) && !opts.force) throw new Error(`${backup} already exists; pass --force to overwrite it`);
-      const { extraction, problems, stats } = migrateExtraction(v1);
-      await fs.writeFile(backup, text);
-      await writeJson(file, extraction);
-      for (const p of problems) console.log(`WARN   ${p}`);
-      console.log(`${slug}: ${stats.attributes} attributes → ${stats.claims} claims, ${stats.contexts} contexts (old file: ${FILES.extractionV1})`);
-      const { review, errors } = await validateExtraction({ slug, root });
-      printValidation(slug, review, errors);
-      return errors.length || !review || review.summary.flagged ? 1 : 0;
     }
     case 'export': {
       const slug = args[0];
