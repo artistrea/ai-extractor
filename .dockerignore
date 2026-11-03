@@ -1,0 +1,8 @@
+.git
+node_modules
+extractions
+*.pdf
+test
+docs
+scripts
+.claude

@@ -46,6 +46,15 @@ AIX="node <skill-base-dir>/../../bin/ai-extractor.js"
 - If `<skill-base-dir>/../../node_modules/pdfjs-dist` is missing, run `npm install --omit=dev` once in
   `<skill-base-dir>/../..`.
 - If the project has `ai-extractor` as a dependency, `npx ai-extractor` works too.
+- If Node can't be used but Docker can, run the same CLI from the image (`docker image ls ai-extractor`
+  shows whether it exists; otherwise `docker build -t ai-extractor <skill-base-dir>/../..`). Mount the
+  project, so a local PDF you pass to `prepare` must be inside it:
+
+  ```bash
+  AIX="docker run --rm -v $PWD:/work -w /work -e AI_EXTRACTOR_DIR=/work/extractions --user $(id -u):$(id -g) ai-extractor"
+  ```
+
+  The CLI then prints container paths: `/work/...` is the project directory.
 
 Extractions live in `./extractions/<slug>/` in the current project; `--dir` or `AI_EXTRACTOR_DIR`
 overrides that. Source PDFs must not be committed: in a git repo whose `.gitignore` does not already cover
@@ -327,7 +336,10 @@ Tell the user:
   `schema` gives a JSON Schema of that JSON for generating pydantic or TypeScript types. The viewer also
   has JSON, CSV and Schema buttons;
 - how to review it: run `node <skill-base-dir>/../../bin/ai-extractor.js serve` (or `npx ai-extractor serve`)
-  from the project directory, which opens http://127.0.0.1:4317/. The default *by source* view
+  from the project directory, which opens http://127.0.0.1:4317/. Without Node, reviewers can use Docker
+  from the project directory: `docker run --rm -p 127.0.0.1:4317:4317 -v "$PWD/extractions:/extractions"
+  -e AI_EXTRACTOR_REVIEWER="<their name>" --user "$(id -u):$(id -g)" ai-extractor`, then open
+  http://localhost:4317/ (the name is stamped on their verdicts). The default *by source* view
   lists each value once with the records using it: `y` / `n` on the value, ✓/✗ per record, `a` for all.
   `V` switches to the *by record* view, and the "needs review" filter shows what is left. Don't start a
   long-running server yourself unless the user asks.

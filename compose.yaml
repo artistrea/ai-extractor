@@ -1,0 +1,14 @@
+# docker compose up --build   →  http://localhost:4317/
+# Set your name for review verdicts: AI_EXTRACTOR_REVIEWER="Jane Doe" docker compose up
+# On Linux, run as your user so audit.jsonl stays yours: HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose up
+services:
+  viewer:
+    build: .
+    image: ai-extractor
+    ports:
+      - "127.0.0.1:4317:4317"
+    volumes:
+      - ./extractions:/extractions
+    environment:
+      AI_EXTRACTOR_REVIEWER: ${AI_EXTRACTOR_REVIEWER:?set AI_EXTRACTOR_REVIEWER to your name (it is stamped on every verdict)}
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"

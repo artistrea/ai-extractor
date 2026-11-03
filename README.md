@@ -5,6 +5,164 @@ This project is meant to solve 1 thing, and 1 thing only.
 When sourcing structured data from documents (pdf only, at least for now),
 it must be easy to audit and verify whether the data is correctly sourced by someone else.
 
+## Install
+
+Requires Docker OR Node ≥ 20 (`nvm install 26 && nvm use`), then `npm install` in this repo.
+
+**As a Claude Code skill (recommended).** Link it into your personal skills so `/ai-extractor`
+works in every project:
+
+```bash
+ln -s "$(pwd)/skills/ai-extractor" ~/.claude/skills/ai-extractor
+```
+
+Or install it as a plugin (`.claude-plugin/` is included):
+
+```
+/plugin marketplace add /path/to/ai-extractor
+/plugin install ai-extractor@ai-extractor
+```
+
+**As a CLI/library in a project:** `npm i -D /path/to/ai-extractor` (or a git URL), then
+`npx ai-extractor …`.
+
+**With Docker (viewer + CLI, no Node needed).** Extraction data isn't in the image. Mount your
+`extractions/` folder (the PDFs and `audit.jsonl` live there, and verdicts are written there):
+
+```bash
+AI_EXTRACTOR_REVIEWER="Your Name" HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose up --build
+# → http://localhost:4317/
+```
+
+Or without compose:
+
+```bash
+docker build -t ai-extractor .
+docker run --rm -p 127.0.0.1:4317:4317 -v "$PWD/extractions:/extractions" \
+  -e AI_EXTRACTOR_REVIEWER="Your Name" --user "$(id -u):$(id -g)" ai-extractor
+docker run --rm -v "$PWD/extractions:/extractions" ai-extractor list   # any CLI command
+```
+
+`AI_EXTRACTOR_REVIEWER` is stamped on every verdict. Without it the container has no git name and
+verdicts would be signed by the container user, so compose refuses to start. Keep the port on `127.0.0.1`.
+Saving verdicts only works when the browser reaches the viewer as `localhost` or an IP (DNS-rebinding guard).
+
+## Use
+
+In any project, ask Claude:
+
+```
+/ai-extractor From ITU-R M.2292 I want you to get data for IMT BS non AAS equipment for each frequency. …
+```
+
+Then review:
+
+```bash
+npx ai-extractor serve            # or: node /path/to/ai-extractor/bin/ai-extractor.js serve
+# in this repo: node main.js
+```
+
+### CLI
+
+| Command | What it does |
+|---|---|
+| `prepare <pdf-or-url> [--slug s] [--title t] [--force]` | Copy the PDF into `extractions/<slug>/` and index every word |
+| `find <slug> <text> [--page n]` | Print citable refs (`p12:56-57`) for text |
+| `validate <slug> [--json]` | Check `extraction.json`, write `review.json`; exit 1 on problems. Also lists attributes a human marked incorrect |
+| `migrate <slug> [--force]` | Convert a format-1 `extraction.json` to format 2 (keeps `extraction.v1.json`; never touches `audit.jsonl`) |
+| `export <slug> [--format json\|csv\|schema] [--out f]` | Typed values per record (flagged values → `null`), or the JSON Schema of that export |
+| `list` | Extractions and their summaries |
+| `serve [--port 4317] [--no-open] [--reviewer name] [--read-only]` | Review viewer; people mark attributes correct/incorrect there |
+
+All commands accept `--dir <path>` (default `$AI_EXTRACTOR_DIR` or `./extractions`).
+
+### Viewer
+
+- **List:** one item per extraction.
+- **Two views**, switched with the **By source / By record** tabs in the toolbar or `V`. Switching keeps your
+  place (a selected value opens its claim and back), and the URL follows (`#/s/<slug>/<claim>`,
+  `#/r/<slug>/<record>/<field>`). The viewer remembers the last view you used; it starts with **by source**.
+  - **By source:** every value once, in page order (with page separators), whichever records use it. Filter by
+    status, *used by* (one record / several) and review state. Select a value to list the
+    records using it, each with ✓/✗ (does the value apply to this record?); click a record name to open it in
+    the record view. Keys: `Y` value is correct, `N` value is incorrect (all records using it), `A` correct for
+    every record listed (the fast path).
+  - **By record:** one record at a time; records are grouped as chips, e.g. frequency band → deployment.
+- **Markers and arrows:** each cited value has a yellow marker with a number tag matching its row. Arrows
+  run from every on-screen marker to its attribute. Row/column/footnote context is outlined for the
+  hovered or selected attribute.
+- **Hover** a row or a marker to see the value, status, **note / logic**, and every quoted source. A
+  marker shared by several attributes lists all of them.
+- **Click** a row to scroll the PDF to its source, or click a marker to jump to its row. Use ↑/↓ to step
+  through rows and +/−/0 to zoom.
+- **Actions:** each row has a **⋯** menu (or press `M` on the selected row) listing every action with its
+  shortcut. By record: *Mark correct* `Y` (confirms the value and that it applies to this record), *Value is incorrect…* `N`
+  (rejects the claim, so for every record using it; the label says how many), *Wrong for this record…* `R`
+  (rejects only this record's use). Shortcuts also work directly on the selected row, and all of them are listed
+  under the filters. The two "incorrect" actions ask for an optional comment, which the agent sees in `validate`.
+  Choosing the active verdict again undoes it. The tooltip shows the value's and this record's review separately
+  when they differ. The row shows the review state as a badge. Filter by **Status** and **Review**
+  (`unreviewed`, `changed`, `incorrect`, `confirmed`). **needs review** shows unreviewed + changed, and
+  alt-click a filter to show only that value. With a filter on, marking a row moves the selection to the
+  next one, so ↓/`y`/`n` is a fast review loop. Record chips show how many attributes still need review, and
+  the list page shows progress per extraction.
+
+### Typed export
+
+```bash
+npx ai-extractor export itu-r-m2292-imt-bs-non-aas > bs.json          # or --format csv
+npx ai-extractor export itu-r-m2292-imt-bs-non-aas --format schema > bs.schema.json
+```
+
+```jsonc
+{
+  "fields": [{ "id": "cell_radius_range", "name": "Cell radius range", "unit": "km",
+               "schema": { "$ref": "ai-extractor:range", "properties": { "min": { "minimum": 0 } } } }, …],
+  "records": [{
+    "id": "1_2ghz-suburban", "group": "1–2 GHz (Table 3)", "label": "Macro suburban",
+    "values": {
+      "antenna_height": 30,
+      "cell_radius_range": { "min": 0.5, "max": 3 },
+      "polarization_slant": [-45, 45],
+      "pattern_params": { "ka": 0.7, "kp": 0.7, "kh": 0.7, "kv": 0.3 },
+      "aclr": { "publisher": "3GPP", "document": "TS 36.104", "version": "11.2.0", "section": "6.6.2" },
+      "downtilt": null, …
+    },
+    "status": { "antenna_height": "literal", "downtilt": "not_applicable", … }
+  }]
+}
+```
+
+In the CSV, units go in the headers (`antenna_height [m]`), and ranges and objects are split into
+sub-columns (`cell_radius_range.min [km]`, `pattern_params.ka`).
+
+`--format schema` describes the JSON export as a standalone JSON Schema: the shared definitions are inlined
+and each value is nullable. Use it to generate types, for example
+`uvx datamodel-code-generator --input bs.schema.json --input-file-type jsonschema` for pydantic models.
+`unit` is an annotation keyword, so a strict validator needs it registered (Ajv: `addKeyword("unit")`).
+The viewer has JSON/CSV/Schema buttons too.
+
+### Files per extraction
+
+```
+extractions/<slug>/
+  source.pdf        the cited document (sha256 recorded; not for git)
+  words.json        word index with boxes (prepare)
+  text/page-NNN.txt AI-readable pages with word IDs (prepare)
+  extraction.json   AI output: contexts, claims (values + citations), records → claims (schema/extraction.schema.json)
+  review.json       resolved boxes + statuses (validate; the viewer recomputes it on every load)
+  audit.jsonl       human review log, append-only, written only by the viewer (keep it; commit it if you commit extractions)
+```
+
+### Library
+
+```js
+import { prepare, validateExtraction, findText, startServer, exportData, exportCsv, readAudit } from 'ai-extractor';
+```
+
+The library can read the review log (`readAudit`, `applyAudit`, `claimFingerprint`, `useFingerprint`) but has no
+function that writes verdicts.
+
 ## How it works
 
 ```
@@ -146,143 +304,6 @@ Planned, not built yet:
   After that, `migrate` reads it and applies the steps from that version to the current one.
 - Typed export filtered by review state (e.g. only `confirmed` values), cross-record checks, a shared check
   library, and a pydantic export of checks.
-
-## Install
-
-Requires Node ≥ 20 (`nvm install 26 && nvm use`), then `npm install` in this repo.
-
-**As a Claude Code skill (recommended).** Link it into your personal skills so `/ai-extractor`
-works in every project:
-
-```bash
-ln -s "$(pwd)/skills/ai-extractor" ~/.claude/skills/ai-extractor
-```
-
-Or install it as a plugin (`.claude-plugin/` is included):
-
-```
-/plugin marketplace add /path/to/ai-extractor
-/plugin install ai-extractor@ai-extractor
-```
-
-**As a CLI/library in a project:** `npm i -D /path/to/ai-extractor` (or a git URL), then
-`npx ai-extractor …`.
-
-## Use
-
-In any project, ask Claude:
-
-```
-/ai-extractor From ITU-R M.2292 I want you to get data for IMT BS non AAS equipment for each frequency. …
-```
-
-Then review:
-
-```bash
-npx ai-extractor serve            # or: node /path/to/ai-extractor/bin/ai-extractor.js serve
-# in this repo: node main.js
-```
-
-### CLI
-
-| Command | What it does |
-|---|---|
-| `prepare <pdf-or-url> [--slug s] [--title t] [--force]` | Copy the PDF into `extractions/<slug>/` and index every word |
-| `find <slug> <text> [--page n]` | Print citable refs (`p12:56-57`) for text |
-| `validate <slug> [--json]` | Check `extraction.json`, write `review.json`; exit 1 on problems. Also lists attributes a human marked incorrect |
-| `migrate <slug> [--force]` | Convert a format-1 `extraction.json` to format 2 (keeps `extraction.v1.json`; never touches `audit.jsonl`) |
-| `export <slug> [--format json\|csv\|schema] [--out f]` | Typed values per record (flagged values → `null`), or the JSON Schema of that export |
-| `list` | Extractions and their summaries |
-| `serve [--port 4317] [--no-open] [--reviewer name] [--read-only]` | Review viewer; people mark attributes correct/incorrect there |
-
-All commands accept `--dir <path>` (default `$AI_EXTRACTOR_DIR` or `./extractions`).
-
-### Viewer
-
-- **List:** one item per extraction.
-- **Two views**, switched with the **By source / By record** tabs in the toolbar or `V`. Switching keeps your
-  place (a selected value opens its claim and back), and the URL follows (`#/s/<slug>/<claim>`,
-  `#/r/<slug>/<record>/<field>`). The viewer remembers the last view you used; it starts with **by source**.
-  - **By source:** every value once, in page order (with page separators), whichever records use it. Filter by
-    status, *used by* (one record / several) and review state. Select a value to list the
-    records using it, each with ✓/✗ (does the value apply to this record?); click a record name to open it in
-    the record view. Keys: `Y` value is correct, `N` value is incorrect (all records using it), `A` correct for
-    every record listed (the fast path).
-  - **By record:** one record at a time; records are grouped as chips, e.g. frequency band → deployment.
-- **Markers and arrows:** each cited value has a yellow marker with a number tag matching its row. Arrows
-  run from every on-screen marker to its attribute. Row/column/footnote context is outlined for the
-  hovered or selected attribute.
-- **Hover** a row or a marker to see the value, status, **note / logic**, and every quoted source. A
-  marker shared by several attributes lists all of them.
-- **Click** a row to scroll the PDF to its source, or click a marker to jump to its row. Use ↑/↓ to step
-  through rows and +/−/0 to zoom.
-- **Actions:** each row has a **⋯** menu (or press `M` on the selected row) listing every action with its
-  shortcut. By record: *Mark correct* `Y` (confirms the value and that it applies to this record), *Value is incorrect…* `N`
-  (rejects the claim, so for every record using it; the label says how many), *Wrong for this record…* `R`
-  (rejects only this record's use). Shortcuts also work directly on the selected row, and all of them are listed
-  under the filters. The two "incorrect" actions ask for an optional comment, which the agent sees in `validate`.
-  Choosing the active verdict again undoes it. The tooltip shows the value's and this record's review separately
-  when they differ. The row shows the review state as a badge. Filter by **Status** and **Review**
-  (`unreviewed`, `changed`, `incorrect`, `confirmed`). **needs review** shows unreviewed + changed, and
-  alt-click a filter to show only that value. With a filter on, marking a row moves the selection to the
-  next one, so ↓/`y`/`n` is a fast review loop. Record chips show how many attributes still need review, and
-  the list page shows progress per extraction.
-
-### Typed export
-
-```bash
-npx ai-extractor export itu-r-m2292-imt-bs-non-aas > bs.json          # or --format csv
-npx ai-extractor export itu-r-m2292-imt-bs-non-aas --format schema > bs.schema.json
-```
-
-```jsonc
-{
-  "fields": [{ "id": "cell_radius_range", "name": "Cell radius range", "unit": "km",
-               "schema": { "$ref": "ai-extractor:range", "properties": { "min": { "minimum": 0 } } } }, …],
-  "records": [{
-    "id": "1_2ghz-suburban", "group": "1–2 GHz (Table 3)", "label": "Macro suburban",
-    "values": {
-      "antenna_height": 30,
-      "cell_radius_range": { "min": 0.5, "max": 3 },
-      "polarization_slant": [-45, 45],
-      "pattern_params": { "ka": 0.7, "kp": 0.7, "kh": 0.7, "kv": 0.3 },
-      "aclr": { "publisher": "3GPP", "document": "TS 36.104", "version": "11.2.0", "section": "6.6.2" },
-      "downtilt": null, …
-    },
-    "status": { "antenna_height": "literal", "downtilt": "not_applicable", … }
-  }]
-}
-```
-
-In the CSV, units go in the headers (`antenna_height [m]`), and ranges and objects are split into
-sub-columns (`cell_radius_range.min [km]`, `pattern_params.ka`).
-
-`--format schema` describes the JSON export as a standalone JSON Schema: the shared definitions are inlined
-and each value is nullable. Use it to generate types, for example
-`uvx datamodel-code-generator --input bs.schema.json --input-file-type jsonschema` for pydantic models.
-`unit` is an annotation keyword, so a strict validator needs it registered (Ajv: `addKeyword("unit")`).
-The viewer has JSON/CSV/Schema buttons too.
-
-### Files per extraction
-
-```
-extractions/<slug>/
-  source.pdf        the cited document (sha256 recorded; not for git)
-  words.json        word index with boxes (prepare)
-  text/page-NNN.txt AI-readable pages with word IDs (prepare)
-  extraction.json   AI output: contexts, claims (values + citations), records → claims (schema/extraction.schema.json)
-  review.json       resolved boxes + statuses (validate; the viewer recomputes it on every load)
-  audit.jsonl       human review log, append-only, written only by the viewer (keep it; commit it if you commit extractions)
-```
-
-### Library
-
-```js
-import { prepare, validateExtraction, findText, startServer, exportData, exportCsv, readAudit } from 'ai-extractor';
-```
-
-The library can read the review log (`readAudit`, `applyAudit`, `claimFingerprint`, `useFingerprint`) but has no
-function that writes verdicts.
 
 ## Development
 
