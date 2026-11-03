@@ -25,7 +25,10 @@ or change a verdict.
   citation checks passed.
 - You may read verdicts. `validate` prints them as `HUMAN …` lines (and under `rejected` in `validate --json`):
   - `HUMAN  claim "<id>" (…, used by …): value marked incorrect by …: <comment>`: the value is wrong.
-    Re-read the page and fix the claim. Every record using it gets the fix.
+    Re-read the page and fix the claim. Every record using it gets the fix. If the line ends with
+    `correct value given: <value>` (`correction` in `--json`), the reviewer typed the value they expect:
+    find it on the page, cite the words it comes from, and set the claim to it. If the document doesn't support
+    it, keep your reading, explain why in the note, and tell the user.
   - `HUMAN  <record> / <field> (…): claim "<id>" marked wrong for this record by …: <comment>`: the value
     may be right, but this record should not use it. Point the record at the right claim, creating one if
     needed.

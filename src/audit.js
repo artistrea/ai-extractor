@@ -20,6 +20,7 @@ import { execFileSync } from 'node:child_process';
 
 import { FILES } from './store.js';
 import { describeChanges } from './changes.js';
+import { checkFieldValue } from './schema.js';
 export const AUDIT_FILE = FILES.audit;
 export const AUDIT_VERSION = 2;
 /** Review states (of a claim, a use, and combined per attribute), in display order. */
@@ -211,7 +212,56 @@ const verdict = {
   },
 };
 
-export const EVENT_TYPES = { verdict };
+// A reviewer's correct value for a claim (entered with "value is incorrect", posted in the same batch as the
+// verdict). `set` is what the claim should become: { value } (typed, valid for the field) or
+// { value: null, status: "not_applicable" }; `set: null` withdraws it. Only the agent changes extraction.json:
+// it reads corrections in `validate` and re-reads the page. Kept separate from verdicts so editing in the
+// viewer can reuse it (more keys in `set`).
+const CORRECTION_STATUSES = ['not_applicable'];
+const correction = {
+  accept(input, { review }) {
+    const { target, fingerprint } = resolveTarget(review, input.target);
+    if (!target.claim) throw new AuditError(400, 'A correction targets a claim: { claim: id }');
+    if (input.fingerprint !== fingerprint) {
+      throw new AuditError(409, 'This value changed since the page was loaded. Reload and review it again.');
+    }
+    const set = input.set;
+    if (set === null) return { target, fingerprint, set: null };
+    if (!set || typeof set !== 'object' || Array.isArray(set) || !('value' in set)) {
+      throw new AuditError(400, '"set" must be { value }, { value: null, status: "not_applicable" } or null');
+    }
+    const extra = Object.keys(set).filter((k) => k !== 'value' && k !== 'status');
+    if (extra.length) throw new AuditError(400, `"set" has unknown key(s) ${extra.map((k) => JSON.stringify(k)).join(', ')}`);
+    if (set.value === null) {
+      if (!CORRECTION_STATUSES.includes(set.status)) throw new AuditError(400, 'A null value needs "status": "not_applicable"');
+      return { target, fingerprint, set: { value: null, status: set.status } };
+    }
+    if (set.status !== undefined) throw new AuditError(400, '"status" only goes with a null value');
+    const claim = review.claims.find((c) => c.id === target.claim);
+    const field = review.fields?.find((f) => f.id === claim.field);
+    if (field?.schema) {
+      const problems = checkFieldValue(field, set.value);
+      if (problems.length) throw new AuditError(400, `The correct value does not fit the field "${field.name ?? field.id}": ${problems.join('; ')}`);
+    }
+    return { target, fingerprint, set: { value: set.value } };
+  },
+
+  // The latest correction on the claim's current fingerprint, as claim.review.correction (null when there is
+  // none or it was withdrawn). A changed claim drops it: the agent acted on it, and the claim is re-reviewed.
+  fold(review, events) {
+    const latest = new Map();
+    for (const e of events) latest.set(e.fingerprint, e);
+    const known = new Set();
+    for (const c of review.claims ?? []) {
+      known.add(c.id).add(c.fingerprint);
+      const e = latest.get(c.fingerprint);
+      c.review.correction = e?.set ? { set: e.set, by: e.by ?? null, at: e.at ?? null } : null;
+    }
+    return { orphaned: events.filter((e) => !known.has(e.fingerprint) && !known.has(e.target?.claim)).length };
+  },
+};
+
+export const EVENT_TYPES = { verdict, correction };
 
 // ---------------------------------------------------------------- folding and I/O
 

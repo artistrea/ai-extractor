@@ -345,3 +345,90 @@ function columns(shape, id) {
 export function columnsFor(field, id = field.id) {
   return columns(fieldShape(field), id);
 }
+
+// ------------------------------------------------------------------ parsing typed input (viewer)
+
+// No decimal comma: "1,000" would silently become 1.
+const NUM = String.raw`[-+−]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?`;
+const toNum = (t) => Number(String(t).replace('−', '-'));
+
+function stripUnit(text, unit) {
+  const t = text.trim();
+  if (!unit) return t;
+  const u = unit === 'deg' ? '(?:deg|°)' : unit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return t.replace(new RegExp(String.raw`\s*${u}$`), '').trim();
+}
+
+function parseNumber(shape, text) {
+  const t = stripUnit(text, shape.unit);
+  if (!new RegExp(`^${NUM}$`, 'i').test(t)) return { error: `expected a number${shape.unit ? ` (in ${shape.unit})` : ''}` };
+  const n = toNum(t);
+  if (shape.kind === 'integer' && !Number.isInteger(n)) return { error: 'expected an integer' };
+  return { value: n };
+}
+
+function parseRange(shape, text) {
+  const t = stripUnit(text, shape.unit);
+  const n = `(${NUM})`;
+  let m;
+  const out = (o) => (shape.integer && [o.min, o.max].some((x) => x !== null && !Number.isInteger(x)) ? { error: 'expected integer bounds' } : { value: o });
+  if ((m = new RegExp(`^${n}\\s*(?:–|—|-|to|\\.\\.)\\s*${n}$`, 'i').exec(t))) return out({ min: toNum(m[1]), max: toNum(m[2]) });
+  if ((m = new RegExp(`^(>=|≥|>)\\s*${n}$`).exec(t))) return out({ min: toNum(m[2]), max: null, ...(m[1] === '>' ? { minExclusive: true } : {}) });
+  if ((m = new RegExp(`^(<=|≤|<)\\s*${n}$`).exec(t))) return out({ min: null, max: toNum(m[2]), ...(m[1] === '<' ? { maxExclusive: true } : {}) });
+  if ((m = new RegExp(`^${n}$`).exec(t))) return out({ min: toNum(m[1]), max: toNum(m[1]) });
+  return { error: 'expected a range like "3–5", "≥ 3" or "< 5"' };
+}
+
+function parseShape(shape, text) {
+  const t = text.trim();
+  switch (shape.kind) {
+    case 'number':
+    case 'integer':
+      return parseNumber(shape, t);
+    case 'boolean':
+      if (/^(yes|true|y)$/i.test(t)) return { value: true };
+      if (/^(no|false|n)$/i.test(t)) return { value: false };
+      return { error: 'expected yes or no' };
+    case 'string':
+      return t ? { value: t } : { error: 'empty' };
+    case 'enum': {
+      const norm = (v) => String(v).toLowerCase().replace(/[\s_-]+/g, '_');
+      const hit = shape.values.find((v) => (typeof v === 'number' ? v === toNum(stripUnit(t, shape.unit)) : norm(v) === norm(t)));
+      return hit !== undefined ? { value: hit } : { error: `expected one of ${shape.values.join(', ')}` };
+    }
+    case 'range':
+      return parseRange(shape, t);
+    case 'array': {
+      const it = sub(shape, shape.items, shape.unit);
+      const parts = stripUnit(t, it.kind === 'number' || it.kind === 'integer' ? it.unit : null).split(/\s*[;,]\s*/).filter(Boolean);
+      const values = [];
+      for (const p of parts) {
+        const r = parseShape(it, p);
+        if (r.error) return { error: `item "${p}": ${r.error}` };
+        values.push(r.value);
+      }
+      return values.length ? { value: values } : { error: 'empty list' };
+    }
+    default:
+      return { error: 'type this value as JSON' };
+  }
+}
+
+/**
+ * Read a value typed by a person for a field: "46 dBm" → 46, "3–5" → { min: 3, max: 5 }, "yes" → true,
+ * "43, 46" → [43, 46]. Text starting with { [ or " is read as JSON. The server validates the result against
+ * the field's schema (src/schema.js), so this only needs to get the shape right.
+ * @returns {{ value: unknown } | { error: string }}
+ */
+export function parseValue(field, text) {
+  const t = String(text ?? '').trim();
+  if (!t) return { error: 'empty' };
+  if (/^[[{"]/.test(t)) {
+    try {
+      return { value: JSON.parse(t) };
+    } catch (e) {
+      return { error: `not valid JSON (${e.message})` };
+    }
+  }
+  return parseShape(fieldShape(field), t);
+}

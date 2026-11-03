@@ -275,6 +275,48 @@ test('"correct" in the record view = a batch (claim + use); fixing the value reo
   assert.equal(claimOf(review, 'h').review.history.length, 2);
 });
 
+test('"value incorrect" can carry the correct value: typed, checked against the field, withdrawn, dropped when the claim changes', async () => {
+  await writeExtraction(extraction());
+  let review = await current();
+  const fix = (r, id, set) => ({ type: 'correction', target: { claim: id }, fingerprint: claimOf(r, id).fingerprint, set });
+
+  const res = await post({ events: [onClaim(review, 'h', 'incorrect', { comment: 'wrong row' }), fix(review, 'h', { value: 25 })] });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(body.claims.find((c) => c.id === 'h').review.correction, { set: { value: 25 }, by: 'Tester', at: body.events[1].at });
+  review = await current();
+  assert.deepEqual(attrOf(review, 'r2', 'a').review.claim.correction.set, { value: 25 }, 'every record using the claim sees it');
+
+  // The server validates the value with the field's schema (minimum 0), all-or-nothing with the verdict.
+  const file = path.join(root, 'demo', AUDIT_FILE);
+  const before = await fs.readFile(file, 'utf8');
+  assert.equal((await post({ events: [onClaim(review, 'p1', 'incorrect'), fix(review, 'p1', { value: 'x' })] })).status, 400);
+  assert.equal((await post(fix(review, 'h', { value: -1 }))).status, 400);
+  assert.equal((await post(fix(review, 'h', { value: null }))).status, 400, 'null needs status not_applicable');
+  assert.equal((await post(fix(review, 'h', { value: 1, note: 'x' }))).status, 400);
+  assert.equal((await post({ type: 'correction', target: { use: { record: 'r1', field: 'a' } }, fingerprint: attrOf(review, 'r1', 'a').fingerprints.use, set: { value: 1 } })).status, 400);
+  assert.equal((await post({ ...fix(review, 'h', { value: 1 }), fingerprint: 'stale' })).status, 409);
+  assert.equal(await fs.readFile(file, 'utf8'), before, 'nothing written');
+
+  assert.equal((await post(fix(review, 'h', { value: null, status: 'not_applicable' }))).status, 200);
+  review = await current();
+  assert.deepEqual(claimOf(review, 'h').review.correction.set, { value: null, status: 'not_applicable' }, 'the latest correction wins');
+
+  // Undo = verdict cleared + correction withdrawn.
+  assert.equal((await post({ events: [onClaim(review, 'h', 'cleared'), fix(review, 'h', null)] })).status, 200);
+  review = await current();
+  assert.equal(claimOf(review, 'h').review.correction, null);
+
+  // A correction on a claim the agent then rewrites no longer applies.
+  assert.equal((await post({ events: [onClaim(review, 'h', 'incorrect'), fix(review, 'h', { value: 25 })] })).status, 200);
+  await writeExtraction(extraction((d) => void (d.claims[0].note = 'reread')));
+  review = await current();
+  assert.equal(claimOf(review, 'h').review.state, 'outdated');
+  assert.equal(claimOf(review, 'h').review.correction, null);
+  assert.equal(review.audit.orphaned, 0, 'old corrections are history, not orphans');
+  await writeExtraction(extraction());
+});
+
 test('a changed claim or use lists what changed since it was reviewed', async () => {
   await writeExtraction(extraction());
   let review = await current();

@@ -29,13 +29,13 @@ export class ActionMenu {
         {
           type: 'button',
           role: 'menuitem',
-          class: `menu-item${item.active?.(attr) ? ' active' : ''}`,
+          class: `menu-item${item.active?.(attr, api) ? ' active' : ''}`,
           disabled: Boolean(disabled),
           title: disabled ?? null,
           on: { click: () => this.#run(item, attr, api) },
         },
-        h('span.menu-check', {}, item.active?.(attr) ? '●' : ''),
-        h('span.menu-label', {}, item.label?.(attr) ?? item.name),
+        h('span.menu-check', {}, item.active?.(attr, api) ? '●' : ''),
+        h('span.menu-label', {}, item.label?.(attr, api) ?? item.name),
         item.key ? h('kbd', {}, item.key.toUpperCase()) : null,
       );
       if (!disabled) buttons.push(btn);

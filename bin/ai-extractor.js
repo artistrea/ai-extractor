@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { prepare } from '../src/prepare.js';
 import { validateExtraction } from '../src/validate.js';
 import { findText } from '../src/find.js';
+import { formatValue } from '../src/types.js';
 import { exportData, exportCsv, exportSchema } from '../src/export.js';
 import fs from 'node:fs/promises';
 import { startServer } from '../src/server.js';
@@ -184,7 +185,8 @@ function rejectedList(review) {
   for (const c of review.claims ?? []) {
     if (c.review?.state !== 'rejected') continue;
     const l = c.review.latest;
-    out.push({ claim: c.id, name: c.name, usedBy: c.usedBy, by: l.by, at: l.at, comment: l.comment });
+    const fix = c.review.correction;
+    out.push({ claim: c.id, name: c.name, usedBy: c.usedBy, by: l.by, at: l.at, comment: l.comment, ...(fix ? { correction: fix.set } : {}) });
   }
   for (const r of review.records) {
     for (const a of r.attributes) {
@@ -220,7 +222,10 @@ function printValidation(slug, review, errors) {
     for (const c of r.checks ?? []) if (c.status === 'fail') console.log(`CHECK  ${r.id} / ${checkNames.get(c.id) ?? c.id}: ${c.detail}`);
   }
   for (const x of rejectedList(review)) {
-    const why = x.comment ? `: ${x.comment}` : ' (no comment)';
+    const field = review.fields?.find((f) => f.id === review.claims?.find((c) => c.id === x.claim)?.field);
+    const fix = x.correction && `correct value given: ${x.correction.status === 'not_applicable' ? 'not applicable' : formatValue(field, x.correction.value)}`;
+    const said = [x.comment, fix].filter(Boolean);
+    const why = said.length ? `: ${said.join('; ')}` : ' (no comment)';
     if (x.record) console.log(`HUMAN  ${x.record} / ${x.attribute} (${x.name}): claim "${x.claim}" marked wrong for this record by ${x.by}${why}`);
     else console.log(`HUMAN  claim "${x.claim}" (${x.name}, used by ${x.usedBy.join(', ') || 'no record'}): value marked incorrect by ${x.by}${why}`);
   }

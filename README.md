@@ -96,25 +96,40 @@ All commands accept `--dir <path>` (default `$AI_EXTRACTOR_DIR` or `./extraction
     records using it, each with ✓/✗ (does the value apply to this record?); click a record name to open it in
     the record view. Keys: `Y` value is correct, `N` value is incorrect (all records using it), `A` correct for
     every record listed (the fast path).
-  - **By record:** one record at a time; records are grouped as chips, e.g. frequency band → deployment.
-- **Markers and arrows:** each cited value has a yellow marker with a number tag matching its row. Arrows
+  - **By record:** one record at a time. The record picker at the top (‹ *group · record* ▾ ›) opens the list of
+    every record, grouped (e.g. frequency band → deployment), with how many attributes each still needs
+    reviewed. `[` / `]` go to the previous / next record.
+- **Markers and arrows:** each cited value has a light gray marker (yellow for the hovered or selected value, so it never looks like context) with a number tag matching its row. Arrows
   run from every on-screen marker to its attribute. Row/column/footnote context is outlined for the
   hovered or selected attribute.
 - **Hover** a row or a marker to see the value, status, **note / logic**, and every quoted source. A
-  marker shared by several attributes lists all of them.
+  marker shared by several attributes lists all of them. From the keyboard, `D` (also in the **⋯** menu) shows
+  the same popup for the selected row, pinned next to its marker in the PDF. It follows the selection
+  (↑/↓), hovering other rows or markers doesn't replace it, and `D` or `Esc` closes it.
+- **Legend:** what the marker styles mean is an overlay at the bottom left of the PDF.
+- **Layout:** text size follows the window (16px at 1600px wide, 13–20px), and **A− / A+** in the toolbar
+  adjust the interface text on top of that (the PDF keeps its own zoom). Drag the divider (the ⋮ grip) between the PDF and
+  the data to resize them, and double-click it to reset. Both are remembered by the browser.
+- **Progress:** the header shows how many rows are reviewed (by record: this record, with every record in
+  the hover text). `U` jumps to the next row that still needs review (unreviewed or changed) among the rows
+  the filters show, continuing into the following records in the record view.
+- **Badges:** the validator's status is a solid pill (`literal` is teal); a human verdict is an outlined badge
+  with an icon (✓ confirmed is green).
 - **Click** a row to scroll the PDF to its source, or click a marker to jump to its row. Use ↑/↓ to step
   through rows and +/−/0 to zoom.
 - **Actions:** each row has a **⋯** menu (or press `M` on the selected row) listing every action with its
   shortcut. By record: *Mark correct* `Y` (confirms the value and that it applies to this record), *Value is incorrect…* `N`
   (rejects the claim, so for every record using it; the label says how many), *Wrong for this record…* `R`
   (rejects only this record's use). Shortcuts also work directly on the selected row, and all of them are listed
-  under the filters. The two "incorrect" actions ask for an optional comment, which the agent sees in `validate`.
+  in the shortcut line under the filters, which `?` (or the **? shortcuts** button) shows or hides. The two "incorrect" actions ask for an optional comment, which the agent sees in `validate`.
+  *Value is incorrect* also takes the **correct value** (optional), typed for the field: `46`, `46 dBm`, `3–5`,
+  `≥ 3`, `yes`, `-45, 45`, an enum value, `n.a.` (not applicable), or JSON. The form previews how it reads it,
+  and the server checks it against the field's schema. The tooltip and `validate` show it.
   Choosing the active verdict again undoes it. The tooltip shows the value's and this record's review separately
   when they differ. The row shows the review state as a badge. Filter by **Status** and **Review**
   (`unreviewed`, `changed`, `incorrect`, `confirmed`). **needs review** shows unreviewed + changed, and
   alt-click a filter to show only that value. With a filter on, marking a row moves the selection to the
-  next one, so ↓/`y`/`n` is a fast review loop. Record chips show how many attributes still need review, and
-  the list page shows progress per extraction.
+  next one, so ↓/`y`/`n` (or `U`/`y`/`n`) is a fast review loop. The list page shows progress per extraction.
 
 ### Typed export
 
@@ -249,6 +264,12 @@ rewritten:
 ```
 
 - `verdict` is `correct`, `incorrect` or `cleared` (undo). The latest event for the current fingerprint wins.
+- A `correction` event holds the correct value a reviewer entered for a claim, in the same batch as the
+  `incorrect` verdict: `{"type":"correction","target":{"claim":"…"},"fingerprint":"…","set":{"value":25}}`
+  (`"set":{"value":null,"status":"not_applicable"}` for "not applicable", `"set":null` to withdraw it, which
+  the viewer does when the verdict is undone or replaced). The value must match the field's schema. It shows
+  as `review.correction` while the claim is unchanged. The agent still edits `extraction.json` itself and cites
+  the words, and once the claim changes the old correction stops showing.
 - The only way to write events is the viewer (`POST /api/reviews/<slug>/events`, one event or
   `{ "events": [...] }` recorded all-or-nothing). The server stamps `id`/`at`/`by`, and it rejects a verdict
   whose fingerprint no longer matches the file on disk (HTTP 409).
@@ -268,7 +289,7 @@ rewritten:
 The long-term goal is a reusable tool that works across many projects and many documents. New capabilities
 plug into two extension points, so they don't spread through the code:
 
-1. **Audit events** (`src/audit.js`): each event type (`verdict` today) registers how to validate a
+1. **Audit events** (`src/audit.js`): each event type (`verdict` and `correction` today) registers how to validate a
    submitted event and how to fold the log into the review. A new kind of human action is a new entry,
    with no new file format and no new endpoint.
 2. **Row actions** (`viewer/actions.js`): each action registers its menu items (name + shortcut), a
@@ -286,7 +307,8 @@ Planned, not built yet:
   per verdict, so this only changes how verdicts fold into a state.
 - **Ask an agent from the browser.** A per-attribute chat/request popup ("this is the wrong column") that
   becomes an event the agent picks up. The agent edits `extraction.json`, and the human re-reviews.
-- **Editing in the viewer.** Corrections made by a human, recorded as events.
+- **Editing in the viewer.** Corrections made by a human, recorded as events. The `correction` event
+  (a value entered with *Value is incorrect*) is the start: editing would add more keys to its `set`.
 - **Several PDFs in one extraction.** One extraction can cite more than one PDF, so citations, markers and
   the viewer need to know which document each word belongs to. When a value is a reference to another
   document that is also part of the extraction (see above), the reference field can hold a *resolved*
@@ -298,12 +320,6 @@ Planned, not built yet:
   are likely to be useful, and automatically check each candidate to confirm whether it is.
 - **Local low-cost model.** Use a small language model running locally for data extraction, for the RAG
   search above, and for traversing documents (and the documents they reference) to find the useful ones.
-- **Better UI.** General polish of the viewer's layout and usability, including:
-  - A **⋯** menu action, shortcut `D`, that shows/hides the selected row's full field popup from the keyboard.
-  - When marking a value incorrect, the reviewer can also enter the correct value, not just a comment
-    (recorded as an event, like **Editing in the viewer** above).
-  - Move the marker legend from the end of the scroll to an overlay at the bottom left of the PDF, with a
-    semi-transparent background.
 - **Caller-chosen locations.** Let the caller say where extraction files are written (`prepare`, `validate`)
   and where they are read from (`serve`, `export`, `list`…), separately and per call, from both the CLI and
   the library API. Today one root (`--dir` / `$AI_EXTRACTOR_DIR` / `./extractions`) does both.

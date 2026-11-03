@@ -25,6 +25,7 @@ import {
   createAjv,
 } from '../src/index.js';
 import { openPdf } from '../src/pdf.js';
+import { parseValue } from '../src/types.js';
 import { fromAttributes } from './helpers/attributes.js';
 
 // Most fixtures are written per attribute (shorthand) and grouped into claims by test/helpers/attributes.js.
@@ -490,4 +491,22 @@ test('export: typed JSON values, flattened CSV and a JSON Schema that validates 
   data.records[0].values.rng = { min: 5, max: 30 };
   data.records[0].values.h = '30 m';
   assert.equal(validate(data), false);
+});
+
+test('parseValue reads a value typed by a reviewer, guided by the field schema', () => {
+  const f = (schema, unit) => ({ schema, unit });
+  assert.deepEqual(parseValue(f({ type: 'number' }, 'dBm'), ' 46 dBm '), { value: 46 });
+  assert.deepEqual(parseValue(f({ type: 'number' }), '−3.5'), { value: -3.5 });
+  assert.ok(parseValue(f({ type: 'number' }), '1,000').error, 'no decimal comma guessing');
+  assert.ok(parseValue(f({ type: 'integer' }), '2.5').error);
+  assert.deepEqual(parseValue(f({ $ref: 'ai-extractor:range' }, 'km'), '0.5–5 km'), { value: { min: 0.5, max: 5 } });
+  assert.deepEqual(parseValue(f({ $ref: 'ai-extractor:range' }), '> 3'), { value: { min: 3, max: null, minExclusive: true } });
+  assert.deepEqual(parseValue(f({ $ref: 'ai-extractor:range' }), '≤ 5'), { value: { min: null, max: 5 } });
+  assert.deepEqual(parseValue(f({ enum: ['small_cell', 'macro'] }), 'Small cell'), { value: 'small_cell' });
+  assert.ok(parseValue(f({ enum: ['small_cell', 'macro'] }), 'micro').error);
+  assert.deepEqual(parseValue(f({ type: 'array', items: { type: 'number' } }, 'deg'), '-45°, 45°'), { value: [-45, 45] });
+  assert.deepEqual(parseValue(f({ type: 'boolean' }), 'No'), { value: false });
+  assert.deepEqual(parseValue(f({ type: 'string' }), 'Single sector'), { value: 'Single sector' });
+  assert.deepEqual(parseValue(f({ type: 'object', properties: { ka: { type: 'number' } } }), '{"ka": 0.7}'), { value: { ka: 0.7 } });
+  assert.ok(parseValue(f({ type: 'object', properties: { ka: { type: 'number' } } }), 'ka 0.7').error, 'objects are typed as JSON');
 });

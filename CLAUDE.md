@@ -93,6 +93,23 @@ Decisions made with the user while planning; keep them unless the user changes t
   generated from the same `items`, so every shortcut is discoverable (user requirement: no hidden shortcuts).
   Viewer filters are generic dimensions per view (status, + `used by` in the source view, + each action's `filter` /
   `claimFilter`). Don't add one-off endpoints/files per action.
+- **Better UI** (done 2026-11-02): `D` = ⋯ menu item (`detailsAction` in `viewer/actions.js`, `api.details`) that pins the
+  selected row's full popup *next to its PDF marker* (user request; below the marker, inside the PDF pane; next to the
+  row if there's no marker); it follows the selection and has priority over hover popups (user decision: hovering only highlights while it is open), `D`/`Esc` close it. *Value is incorrect* also takes the correct
+  value: `correction` event (`src/audit.js`, `set: { value } | { value: null, status: "not_applicable" } | null`,
+  Ajv-checked against the field, posted in the verdict's batch, withdrawn by the viewer when the verdict is undone or
+  replaced, shown as `claim.review.correction` while the fingerprint is current, printed by `validate`). Typed input is
+  read by `parseValue` (`src/types.js`, browser-safe, no decimal comma). Marker legend = overlay at the PDF's bottom left.
+- **Layout polish** (done 2026-11-02, user asked for text that follows the screen): all CSS sizes are rem over
+  `html { font-size: calc(clamp(13px, 0.4vw + 9.6px, 20px) * var(--ui-scale)) }` (borders/shadows stay px;
+  `.page-stack` padding stays 16px because `pdfview.js` assumes it); A−/A+ = `viewer/textsize.js`. Compact one-line
+  header; one row per filter group; shortcut line folded behind `?` (button always visible); record chips moved into a
+  picker popover (`[`/`]`); draggable split (`setupSplit`); progress line + `U` next to review (actions declare
+  `progress`/`claimProgress`/`needsReview`/`claimNeedsReview`; `SCREEN_KEYS` entries may have `views`). `literal` is teal
+  and review badges are outlined so they don't look like "confirmed". The user rejected shortening the `D` popup: the
+  whole note matters more than the table under it. Popup order (user decision): name + status · value with type on the
+  far right · used by (one record per line) · review state · note / logic · issues, checks, claim id, sources. `D`
+  placement avoids the union of the value's markers on that page (below, above, right, left, else least overlap).
 - pdf.js 6 removed `PageViewport.convertToViewportRectangle`; use `convertToViewportPoint` on two corners.
 - **Values are typed** (user request, 2026-11-02: string values would need another stochastic pass
   before use in simulations). `extraction.json` declares `fields` once as `{ id, name, description?, unit?, schema }`;

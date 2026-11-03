@@ -14,7 +14,7 @@ export class PdfView {
     this.container = container;
     this.stack = h('div.page-stack');
     container.append(this.stack);
-    this.pages = []; // { n, proxy, base (scale-1 viewport), el, canvas, overlay, rendered, task }
+    this.pages = []; // { n, proxy, base (scale-1 viewport), el, canvas, fill, overlay, rendered, task }
     this.zoom = 1; // multiplier on top of fit-to-width
     this.fitScale = 1;
     this.observer = new IntersectionObserver((entries) => this.#onIntersect(entries), {
@@ -38,10 +38,12 @@ export class PdfView {
       const proxy = await this.doc.getPage(n);
       const base = proxy.getViewport({ scale: 1 });
       const canvas = h('canvas.page-canvas');
+      // Value-marker fills get their own layer (see .page-fill in style.css); outlines, tags… go in the overlay.
+      const fill = h('div.page-fill');
       const overlay = h('div.page-overlay');
-      const el = h('div.page', { dataset: { page: n } }, canvas, overlay, h('div.page-number', {}, `${n}`));
+      const el = h('div.page', { dataset: { page: n } }, canvas, fill, overlay, h('div.page-number', {}, `${n}`));
       this.stack.append(el);
-      const page = { n, proxy, base, el, canvas, overlay, rendered: 0, task: null };
+      const page = { n, proxy, base, el, canvas, fill, overlay, rendered: 0, task: null };
       this.pages.push(page);
       this.observer.observe(el);
     }
@@ -138,8 +140,16 @@ export class PdfView {
     return this.pages[pageNumber - 1]?.overlay ?? null;
   }
 
+  /** Layer for value markers: opaque fills, multiplied onto the page as a whole, so overlaps never darken. */
+  fillFor(pageNumber) {
+    return this.pages[pageNumber - 1]?.fill ?? null;
+  }
+
   clearMarkers() {
-    for (const p of this.pages) p.overlay.replaceChildren();
+    for (const p of this.pages) {
+      p.fill.replaceChildren();
+      p.overlay.replaceChildren();
+    }
   }
 
   /** Scroll so that the element is centred in the PDF pane. */

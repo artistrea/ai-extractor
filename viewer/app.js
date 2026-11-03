@@ -3,6 +3,9 @@
 
 import { h, clear, getJson, STATUSES, STATUS_LABEL } from './dom.js';
 import { renderReview } from './review.js';
+import { applyTextSize, textSizeControls } from './textsize.js';
+
+applyTextSize();
 
 const app = document.getElementById('app');
 const ui = { crumb: document.getElementById('crumb'), toolbar: document.getElementById('toolbar') };
@@ -35,6 +38,7 @@ async function route() {
 
 async function renderList() {
   document.title = 'ai-extractor — reviews';
+  ui.toolbar.replaceChildren(textSizeControls());
   const { root, reviews } = await getJson('/api/reviews');
   const list = h('div.review-list');
   if (!reviews.length) {

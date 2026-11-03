@@ -2,6 +2,7 @@
 //   node scripts/screenshot.mjs <url> <out.png> [script.js] [waitMs]
 // Prints console messages/exceptions; optional script is evaluated in the page (may return
 // { mouse: [x, y] } to hover there). Start the viewer first: node bin/ai-extractor.js serve --no-open
+// Window size: SCREENSHOT_SIZE=2560x1440 (default 1600x1000).
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,9 +10,10 @@ import path from 'node:path';
 
 const [url, out, scriptFile, waitArg] = process.argv.slice(2);
 const wait = Number(waitArg ?? 4000);
+const [W, H] = (process.env.SCREENSHOT_SIZE ?? '1600x1000').split('x').map(Number);
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-extractor-chrome-'));
 const port = 9333;
-const chrome = spawn('google-chrome', ['--headless=new', '--disable-gpu', '--no-sandbox', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--window-size=1600,1000', 'about:blank'], { stdio: 'ignore' });
+const chrome = spawn('google-chrome', ['--headless=new', '--disable-gpu', '--no-sandbox', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, `--window-size=${W},${H}`, 'about:blank'], { stdio: 'ignore' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let targets;
 for (let i = 0; i < 50; i++) {
@@ -33,7 +35,7 @@ const send = (method, params = {}) => new Promise((r) => { const i = ++id; pendi
 await send('Runtime.enable');
 await send('Log.enable');
 await send('Page.enable');
-await send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
+await send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: false });
 await send('Page.navigate', { url });
 await sleep(wait);
 if (scriptFile) {

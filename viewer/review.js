@@ -11,10 +11,13 @@ import { h, clear, getJson, formatValue, describeType, STATUSES, STATUS_LABEL, S
 import { PdfView } from './pdfview.js';
 import { ACTIONS, MENU_ITEMS, SCREEN_KEYS } from './actions.js';
 import { ActionMenu } from './menu.js';
+import { textSizeControls } from './textsize.js';
 
 const PALETTE = ['#d9480f', '#1971c2', '#2f9e44', '#9c36b5', '#e8590c', '#0c8599', '#c2255c', '#5c940d', '#6741d9', '#a61e4d'];
 
 const VIEW_KEY = 'ai-extractor.view';
+const KEYS_KEY = 'ai-extractor.showShortcuts';
+const SPLIT_KEY = 'ai-extractor.split';
 const VIEWS = [
   { id: 'source', label: 'By source', help: 'One row per value as read from the PDF, in page order. Review each value once, and which records use it.' },
   { id: 'record', label: 'By record', help: 'One record at a time, a row per field.' },
@@ -90,6 +93,11 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
     h('button.tool', { title: 'Fit width (0)', on: { click: () => view.setZoom(1) } }, 'fit'),
     h('button.tool', { title: 'Zoom in (+)', on: { click: () => view.setZoom(view.zoom * 1.2) } }, '+'),
     h('span.tool-sep'),
+    textSizeControls(() => {
+      arrows.schedule();
+      if (tooltip.pinned) placeDetails(ctx);
+    }),
+    h('span.tool-sep'),
     h('a.tool', { href: `/api/reviews/${encodeURIComponent(slug)}/export.json`, title: 'Typed values per record (JSON)' }, 'JSON'),
     h('a.tool', { href: `/api/reviews/${encodeURIComponent(slug)}/export.csv`, title: 'One row per record (CSV)' }, 'CSV'),
     h('a.tool', { href: `/api/reviews/${encodeURIComponent(slug)}/export.schema.json`, title: 'JSON Schema of the JSON export (generate pydantic/TypeScript types from it)' }, 'Schema'),
@@ -99,13 +107,36 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
   const tooltip = new Tooltip(document.getElementById('tooltip'));
   tooltip.checkName = (id) => state.checkDefs.get(id)?.name;
   tooltip.extras = (item) => ACTIONS.map((act) => (item.isClaim ? act.claimTooltip?.(item) : act.tooltip?.(item)));
-  tooltip.recordLabel = (id) => recordName(state.recordById.get(id));
+  tooltip.record = (id) => state.recordById.get(id);
   view.onLayout = () => arrows.schedule();
-  pdfPane.addEventListener('scroll', () => arrows.schedule(), { passive: true });
-  dataPane.addEventListener('scroll', () => arrows.schedule(), { passive: true });
-  window.addEventListener('resize', () => arrows.schedule());
+  const onMove = () => {
+    arrows.schedule();
+    if (tooltip.pinned) placeDetails(ctx);
+  };
+  pdfPane.addEventListener('scroll', onMove, { passive: true });
+  dataPane.addEventListener('scroll', onMove, { passive: true });
+  window.addEventListener('resize', onMove);
 
-  const ctx = { state, view, arrows, tooltip, dataPane, slug, viewTabs, menu: new ActionMenu() };
+  // Marker legend: an overlay at the bottom left of the PDF (pointer events pass through to the markers).
+  layout.append(
+    h(
+      'div.legend',
+      { 'aria-label': 'Marker legend' },
+      h('span', {}, h('i.swatch.swatch-idle'), 'cited value'),
+      h('span', {}, h('i.swatch.swatch-value'), 'the selected value (or the hovered one when nothing is selected)'),
+      h('span', {}, h('i.swatch.swatch-context'), 'its context (row / column / notes)'),
+      h('span', {}, h('i.swatch.swatch-broken'), 'broken citation'),
+    ),
+  );
+
+  const ctx = {
+    state, view, arrows, tooltip, dataPane, pdfPane, slug, viewTabs,
+    menu: new ActionMenu(),
+    details: false, // the D popup is open
+    showKeys: localStorage.getItem(KEYS_KEY) === '1', // the shortcut line (?) is shown
+    recordPanel: null, // the open record picker list
+  };
+  setupSplit(layout, gutter, onMove);
   ctx.api = actionApi(ctx, session);
   updateViewTabs(ctx);
   renderDataPane(ctx);
@@ -142,10 +173,11 @@ function renderDataPane(ctx) {
   state.rows.clear();
   state.checkRows = [];
 
+  // One line: title, meta, then Prompt / Extractor notes (open full width).
   const header = h(
     'div.data-header',
     {},
-    h('h1', {}, review.title),
+    h('h1', { title: review.title }, review.title),
     h(
       'div.meta',
       {},
@@ -161,14 +193,9 @@ function renderDataPane(ctx) {
       : null,
   );
 
-  const parts = state.mode === 'source' ? renderSourceBody(ctx) : [renderRecordNav(ctx), renderRecordBody(ctx)];
-  const legend = h(
-    'div.legend',
-    {},
-    h('span', {}, h('i.swatch.swatch-value'), 'cited value'),
-    h('span', {}, h('i.swatch.swatch-context'), 'context (row/column/notes) — shown for the hovered or selected row'),
-  );
-  clear(dataPane).append(header, ...parts, legend);
+  closeRecordPanel(ctx);
+  const parts = state.mode === 'source' ? renderSourceBody(ctx) : [renderRecordBody(ctx)];
+  clear(dataPane).append(header, ...parts);
 }
 
 function renderRecordNav(ctx) {
@@ -323,12 +350,13 @@ function renderRecordBody(ctx) {
     return body;
   }
   const r = state.record;
+  const all = state.review.records.flatMap((x) => x.attributes);
   const sticky = h(
     'div.record-sticky',
     {},
-    h('div.record-title', {}, r.group ? h('span.record-title-group', {}, r.group) : null, h('h2', {}, r.label)),
+    h('div.record-title', {}, recordPicker(ctx), stickyEnd(ctx, ACTIONS.map((act) => act.progress?.(r.attributes, all)))),
     filterBar(ctx, r.attributes),
-    shortcutHelp(state.mode),
+    shortcutHelp(ctx),
   );
   body.append(sticky, r.description ? h('p.record-desc', {}, r.description) : null);
   reserveStickySpace(ctx, sticky);
@@ -340,6 +368,154 @@ function renderRecordBody(ctx) {
   body.append(list);
   if (r.checks?.length) body.append(renderChecks(ctx, r));
   return body;
+}
+
+/** ‹ [group · record ▾] ›: the current record; the button opens the list of every record (chips by group). */
+function recordPicker(ctx) {
+  const { state } = ctx;
+  const r = state.record;
+  const i = state.review.records.indexOf(r);
+  const n = state.review.records.length;
+  const flags = countStatus(r, 'flagged');
+  const wrap = h('div.record-picker');
+  wrap.append(
+    h('button.record-step', { type: 'button', title: 'Previous record ([)', disabled: i <= 0, on: { click: () => stepRecord(ctx, -1) } }, '‹'),
+    h(
+      'button.record-pick',
+      {
+        type: 'button',
+        title: `${r.description ?? r.label}\nRecord ${i + 1} of ${n}. Click to choose another.`,
+        'aria-haspopup': 'true',
+        'aria-expanded': 'false',
+        on: {
+          click: (e) => {
+            e.stopPropagation();
+            toggleRecordPanel(ctx, wrap, e.currentTarget);
+          },
+        },
+      },
+      r.group ? h('span.record-pick-group', {}, r.group) : null,
+      h(
+        'span.record-pick-main',
+        {},
+        h('span.record-pick-label', {}, r.label),
+        flags ? h('span.chip-flag', { title: 'flagged attributes' }, `⚑${flags}`) : null,
+        ACTIONS.map((act) => act.chip?.(r)),
+        h('span.record-pick-caret', {}, '▾'),
+      ),
+    ),
+    h('button.record-step', { type: 'button', title: 'Next record (])', disabled: i >= n - 1, on: { click: () => stepRecord(ctx, 1) } }, '›'),
+  );
+  return wrap;
+}
+
+function toggleRecordPanel(ctx, wrap, button) {
+  if (ctx.recordPanel) return closeRecordPanel(ctx);
+  const panel = h('div.record-panel', { on: { click: (e) => e.stopPropagation() } }, renderRecordNav(ctx));
+  wrap.append(panel);
+  button.setAttribute('aria-expanded', 'true');
+  const onPointer = (e) => {
+    if (!wrap.contains(e.target)) closeRecordPanel(ctx);
+  };
+  document.addEventListener('pointerdown', onPointer, true);
+  ctx.recordPanel = { panel, close: () => (document.removeEventListener('pointerdown', onPointer, true), panel.remove(), button.setAttribute('aria-expanded', 'false')) };
+  (panel.querySelector('.record-chip.active') ?? panel.querySelector('.record-chip'))?.focus();
+}
+
+function closeRecordPanel(ctx) {
+  ctx.recordPanel?.close();
+  ctx.recordPanel = null;
+}
+
+function stepRecord(ctx, d) {
+  const { state } = ctx;
+  if (state.mode !== 'record') return;
+  const next = state.review.records[state.review.records.indexOf(state.record) + d];
+  if (next) switchRecord(ctx, next);
+}
+
+// ---------------------------------------------------------------- next to review (U)
+
+const needsReview = (item) => ACTIONS.some((act) => (item.isClaim ? act.claimNeedsReview?.(item) : act.needsReview?.(item)));
+
+/**
+ * U: the next row (after the selected one, wrapping around) that still needs review and that the filters show.
+ * By record it goes on through the following records. Filters are left alone.
+ */
+function nextToReview(ctx) {
+  const { state } = ctx;
+  const after = (list, id) => {
+    const i = list.findIndex((x) => x.id === id);
+    return [list.slice(i + 1), list.slice(0, i + 1)];
+  };
+  let hit = null;
+  if (state.mode === 'source') {
+    const [rest, before] = after(state.claimList, state.selected);
+    hit = [...rest, ...before].find((c) => isVisible(state, c) && needsReview(c));
+    if (hit) return select(ctx, hit.id, { scrollPdf: true, scrollData: true });
+  } else if (state.record) {
+    const recs = state.review.records;
+    const ri = recs.indexOf(state.record);
+    const [rest, before] = after(state.record.attributes, state.selected);
+    const order = [
+      ...rest.map((a) => [state.record, a]),
+      ...[...recs.slice(ri + 1), ...recs.slice(0, ri)].flatMap((r) => r.attributes.map((a) => [r, a])),
+      ...before.map((a) => [state.record, a]),
+    ];
+    hit = order.find(([, a]) => isVisible(state, a) && needsReview(a));
+    if (hit) {
+      if (hit[0] !== state.record) switchRecord(ctx, hit[0]);
+      return select(ctx, hit[1].id, { scrollPdf: true, scrollData: true });
+    }
+  }
+  const all = state.mode === 'source' ? state.claimList : state.review.records.flatMap((r) => r.attributes);
+  const hidden = all.filter((x) => !isVisible(state, x) && needsReview(x)).length;
+  toast(hidden ? `Nothing left to review in the rows shown (${hidden} hidden by the filters).` : 'Nothing left to review.');
+}
+
+// ---------------------------------------------------------------- resizable split
+
+/** Drag the gutter to share the width between the PDF and the data; double-click resets. Remembered. */
+function setupSplit(layout, gutter, onChange) {
+  const apply = (f) => {
+    layout.style.gridTemplateColumns = f ? `minmax(0, ${f}fr) var(--gutter) minmax(20rem, ${1 - f}fr)` : '';
+  };
+  const saved = Number(localStorage.getItem(SPLIT_KEY));
+  apply(saved > 0 && saved < 1 ? saved : null);
+  gutter.title = 'Drag to resize the panes · double-click to reset';
+  // Visible affordance: a divider line plus a grip in the middle (drawn above the arrows).
+  gutter.append(h('div.gutter-line'), h('div.gutter-grip', { 'aria-hidden': 'true' }, h('span'), h('span'), h('span')));
+  gutter.setAttribute('role', 'separator');
+  gutter.setAttribute('aria-orientation', 'vertical');
+  gutter.setAttribute('aria-label', 'Resize the PDF and data panes');
+  gutter.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    layout.classList.add('resizing');
+    const move = (ev) => {
+      const b = layout.getBoundingClientRect();
+      const g = gutter.offsetWidth;
+      const f = Math.min(0.8, Math.max(0.2, (ev.clientX - b.left - g / 2) / (b.width - g)));
+      apply(f);
+      localStorage.setItem(SPLIT_KEY, f.toFixed(3));
+      onChange();
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      layout.classList.remove('resizing');
+      onChange();
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  });
+  gutter.addEventListener('dblclick', () => {
+    localStorage.removeItem(SPLIT_KEY);
+    apply(null);
+    onChange();
+  });
 }
 
 // ---------------------------------------------------------------- by source
@@ -367,9 +543,10 @@ function renderSourceBody(ctx) {
       {},
       h('span.record-title-group', {}, 'All records'),
       h('h2', {}, `${claims.length} values, in page order`),
+      stickyEnd(ctx, ACTIONS.map((act) => act.claimProgress?.(claims))),
     ),
     filterBar(ctx, claims),
-    shortcutHelp(state.mode),
+    shortcutHelp(ctx),
   );
   reserveStickySpace(ctx, sticky);
   const list = h('ol.attrs.claims');
@@ -494,7 +671,10 @@ function switchView(ctx, mode, target = {}) {
   ctx.dataPane.scrollTop = 0;
   buildMarkers(ctx);
   if (sel && state.rows.has(sel)) select(ctx, sel, { scrollPdf: true, scrollData: true });
-  else setUrl(ctx);
+  else {
+    setUrl(ctx);
+    refreshDetails(ctx);
+  }
 }
 
 /** The rows the current view can show, in order (before filters). */
@@ -609,13 +789,44 @@ function reserveStickySpace(ctx, sticky) {
   update();
 }
 
-/** Every shortcut, generated from the same lists that bind them (so none can be hidden). */
-function shortcutHelp(mode) {
+/** Right end of the sticky title line: progress, then the `?` button that shows the shortcut line. */
+function stickyEnd(ctx, progress) {
+  const btn = h(
+    'button.keys-btn',
+    {
+      type: 'button',
+      class: `keys-btn${ctx.showKeys ? ' on' : ''}`,
+      title: 'Keyboard shortcuts (?)',
+      'aria-pressed': String(ctx.showKeys),
+      on: { click: () => toggleShortcuts(ctx) },
+    },
+    h('kbd', {}, '?'),
+    h('span.keys-label', {}, ' shortcuts'),
+  );
+  return h('span.sticky-end', {}, progress, btn);
+}
+
+function toggleShortcuts(ctx) {
+  ctx.showKeys = !ctx.showKeys;
+  localStorage.setItem(KEYS_KEY, ctx.showKeys ? '1' : '0');
+  for (const el of ctx.dataPane.querySelectorAll('.kbd-help')) el.hidden = !ctx.showKeys;
+  for (const el of ctx.dataPane.querySelectorAll('.keys-btn')) {
+    el.classList.toggle('on', ctx.showKeys);
+    el.setAttribute('aria-pressed', String(ctx.showKeys));
+  }
+}
+
+/**
+ * Every shortcut, generated from the same lists that bind them (so none can be hidden). Folded away behind
+ * `?` (the button next to the progress is always visible), remembered per browser.
+ */
+function shortcutHelp(ctx) {
+  const mode = ctx.state.mode;
   return h(
     'div.kbd-help',
-    { 'aria-label': 'Keyboard shortcuts' },
+    { 'aria-label': 'Keyboard shortcuts', hidden: !ctx.showKeys },
     [
-      ...SCREEN_KEYS.map((k) => [k.keys, k.name]),
+      ...SCREEN_KEYS.filter((k) => !k.views || k.views.includes(mode)).map((k) => [k.keys, k.name]),
       ...MENU_ITEMS[mode].filter((it) => it.key).map((it) => [[it.key.toUpperCase()], it.name.replace(/…$/, '').toLowerCase()]),
     ].map(([keys, name]) => h('span.kbd-item', {}, keys.map((k) => h('kbd', {}, k)), ` ${name}`)),
   );
@@ -624,7 +835,7 @@ function shortcutHelp(mode) {
 function openMenu(ctx, attr, anchor) {
   if (!anchor) return;
   if (ctx.state.selected !== attr.id) select(ctx, attr.id, { scrollPdf: true });
-  ctx.tooltip.hide();
+  if (!ctx.details) ctx.tooltip.hide();
   ctx.menu.open(anchor, attr, ctx.api, MENU_ITEMS[ctx.state.mode]);
 }
 
@@ -644,6 +855,7 @@ function rerender(ctx) {
     state.selected = null;
   }
   applyHighlight(ctx);
+  refreshDetails(ctx);
 }
 
 /** What actions get to use (see viewer/actions.js). */
@@ -652,6 +864,12 @@ function actionApi(ctx, session) {
   return {
     session,
     row: (item) => state.rows.get(item.id) ?? null,
+    details: {
+      get isOpen() {
+        return ctx.details;
+      },
+      toggle: () => toggleDetails(ctx),
+    },
     async post(input) {
       let body;
       try {
@@ -712,6 +930,7 @@ function switchRecord(ctx, record) {
   renderDataPane(ctx);
   ctx.dataPane.scrollTop = scroll;
   buildMarkers(ctx);
+  refreshDetails(ctx);
 }
 
 // ---------------------------------------------------------------- markers
@@ -753,10 +972,18 @@ function buildMarkers(ctx) {
             },
           },
         });
-        // Number tag on the first box of each value source, matching the row number.
-        if (s.role === 'value' && ri === 0) el.append(h('span.marker-tag', {}, String(i + 1)));
         el._primary = s.role === 'value' && ri === 0;
-        overlay.append(el);
+        if (s.role === 'value') {
+          view.fillFor(rect.page).append(el);
+          // Number tag on the first box of each value source, matching the row number. It sits in the overlay
+          // (not multiplied with the fills) so its white text stays readable over the page text.
+          if (ri === 0) {
+            el._tag = h('span.marker-tag', {
+              style: { left: `${pct.left}%`, top: `${pct.top}%`, '--attr-color': color },
+            }, String(i + 1));
+            overlay.append(el._tag);
+          }
+        } else overlay.append(el);
         els.push(el);
       });
     });
@@ -794,6 +1021,8 @@ function hover(ctx, attrIds, event, checkId = null) {
   state.hoveredCheck = checkId;
   applyHighlight(ctx);
   ctx.arrows.schedule();
+  // The D popup has priority: while it's open, hovering only highlights.
+  if (ctx.details) return refreshDetails(ctx);
   if (checkId) {
     const res = state.record?.checks.find((c) => c.id === checkId);
     return tooltip.showCheck(state.checkDefs.get(checkId), res, event);
@@ -803,8 +1032,83 @@ function hover(ctx, attrIds, event, checkId = null) {
   tooltip.show(attrs, event);
 }
 
+// ---------------------------------------------------------------- details popup (D)
+
+/** D: show / hide the selected row's full popup, pinned next to its PDF marker; it follows the selection. */
+function toggleDetails(ctx) {
+  ctx.details = !ctx.details && Boolean(ctx.state.selected);
+  refreshDetails(ctx);
+}
+
+function refreshDetails(ctx) {
+  const { state, tooltip } = ctx;
+  const item = ctx.details && state.selected ? itemById(state, state.selected) : null;
+  if (!item) {
+    ctx.details = false;
+    if (tooltip.pinned) tooltip.hide();
+    return;
+  }
+  tooltip.show([item], null, { pinned: true });
+  placeDetails(ctx);
+}
+
+/**
+ * Next to the value's markers without covering any of them: a value can span several lines (or cells), so the
+ * box is the union of every value marker on the primary marker's page. Below that box if the popup fits,
+ * else above, else beside it (right, then left), else wherever it covers least; always inside the PDF pane
+ * so the data pane stays visible. A value without a marker gets it next to its row instead.
+ */
+function placeDetails(ctx) {
+  const { state, tooltip } = ctx;
+  const els = state.markers.get(state.selected) ?? [];
+  const primary = els.find((e) => e._primary) ?? els.find((e) => e.classList.contains('role-value')) ?? els[0];
+  const box = tooltip.el.getBoundingClientRect();
+  const gap = 10;
+  if (!primary) {
+    const row = state.rows.get(state.selected)?.getBoundingClientRect();
+    if (row) tooltip.place(ctx.dataPane.getBoundingClientRect().left - box.width - gap, row.top);
+    return;
+  }
+  const page = primary.dataset.page;
+  const rects = els
+    .filter((e) => e.dataset.page === page && (e.classList.contains('role-value') || e === primary))
+    .map((e) => e.getBoundingClientRect());
+  const m = {
+    left: Math.min(...rects.map((r) => r.left)),
+    right: Math.max(...rects.map((r) => r.right)),
+    top: Math.min(...rects.map((r) => r.top)),
+    bottom: Math.max(...rects.map((r) => r.bottom)),
+  };
+  const pane = ctx.pdfPane.getBoundingClientRect();
+  const lo = { x: pane.left + 8, y: Math.max(pane.top, 0) + 8 };
+  const hi = { x: pane.right - box.width - 8, y: Math.min(pane.bottom, window.innerHeight) - box.height - 8 };
+  const clampX = (x) => Math.min(Math.max(x, lo.x), Math.max(lo.x, hi.x));
+  const clampY = (y) => Math.min(Math.max(y, lo.y), Math.max(lo.y, hi.y));
+  const candidates = [
+    { x: clampX(m.left), y: m.bottom + gap }, // below
+    { x: clampX(m.left), y: m.top - gap - box.height }, // above
+    { x: m.right + gap, y: clampY(m.top) }, // right
+    { x: m.left - gap - box.width, y: clampY(m.top) }, // left
+  ];
+  const fits = (c) => c.x >= lo.x - 0.5 && c.x <= hi.x + 0.5 && c.y >= lo.y - 0.5 && c.y <= hi.y + 0.5;
+  const overlap = (c) => {
+    const w = Math.max(0, Math.min(c.x + box.width, m.right) - Math.max(c.x, m.left));
+    const h2 = Math.max(0, Math.min(c.y + box.height, m.bottom) - Math.max(c.y, m.top));
+    return w * h2;
+  };
+  const best =
+    candidates.find(fits) ??
+    candidates.map((c) => ({ x: clampX(c.x), y: clampY(c.y) })).sort((a, b) => overlap(a) - overlap(b))[0];
+  tooltip.place(best.x, best.y);
+}
+
+/**
+ * The rows whose markers / arrows are highlighted: only one focus at a time. A selected row wins over hovering
+ * other rows (hover then only shows the tooltip); hovering a check still shows the values it involves.
+ */
 function focusSet(state) {
-  return new Set([...state.hovered, state.selected].filter(Boolean));
+  if (state.hoveredCheck || !state.selected) return new Set(state.hovered);
+  return new Set([state.selected]);
 }
 
 function select(ctx, attrId, { scrollPdf = false, scrollData = false } = {}) {
@@ -814,6 +1118,7 @@ function select(ctx, attrId, { scrollPdf = false, scrollData = false } = {}) {
   if (changed) updateUseList(ctx);
   applyHighlight(ctx);
   setUrl(ctx);
+  refreshDetails(ctx);
   if (attrId) {
     const els = state.markers.get(attrId) ?? [];
     const target = els.find((e) => e._primary) ?? els[0];
@@ -841,7 +1146,8 @@ function flash(els) {
 function applyHighlight(ctx) {
   const { state } = ctx;
   const focus = focusSet(state);
-  const hovered = new Set(state.hovered);
+  const hovered = state.selected && !state.hoveredCheck ? new Set() : new Set(state.hovered);
+  ctx.dataPane.classList.toggle('has-selection', Boolean(state.selected));
   for (const [id, row] of state.rows) {
     row.classList.toggle('selected', id === state.selected);
     row.classList.toggle('hovered', hovered.has(id));
@@ -850,6 +1156,8 @@ function applyHighlight(ctx) {
     for (const el of els) {
       el.classList.toggle('active', focus.has(id));
       el.classList.toggle('dim', focus.size > 0 && !focus.has(id));
+      el._tag?.classList.toggle('dim', focus.size > 0 && !focus.has(id));
+      el._tag?.classList.toggle('active', focus.has(id));
     }
   }
   for (const [id, els] of state.checkMarkers) for (const el of els) el.classList.toggle('show', id === state.hoveredCheck);
@@ -860,12 +1168,22 @@ function onKeyDown(ctx, e) {
   if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
   const { state, view } = ctx;
   if (e.key === 'Escape') {
+    if (ctx.recordPanel) return closeRecordPanel(ctx);
+    if (ctx.details) return toggleDetails(ctx);
     select(ctx, null);
     return;
   }
-  if (e.key === 'v' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    e.preventDefault();
-    return switchView(ctx, state.mode === 'source' ? 'record' : 'source');
+  if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.key === 'v') {
+      e.preventDefault();
+      return switchView(ctx, state.mode === 'source' ? 'record' : 'source');
+    }
+    if (e.key === '?') return toggleShortcuts(ctx);
+    if (e.key === 'u') {
+      e.preventDefault();
+      return nextToReview(ctx);
+    }
+    if ((e.key === '[' || e.key === ']') && state.mode === 'record') return stepRecord(ctx, e.key === ']' ? 1 : -1);
   }
   if (state.selected && !e.ctrlKey && !e.metaKey && !e.altKey) {
     const attr = itemById(state, state.selected);
@@ -976,15 +1294,35 @@ class Arrows {
 
 // ---------------------------------------------------------------- tooltip
 
-const usedByText = (names) => (names.length <= 3 ? names.join('; ') : `${names.slice(0, 3).join('; ')} and ${names.length - 3} more`);
+/** Records using a value, one per line (group dimmed), so it's clear where one name ends and the next begins. */
+function usedByList(label, ids, recordById, max = 8) {
+  if (!ids.length) return null;
+  const shown = ids.length > max ? ids.slice(0, max - 1) : ids;
+  return h(
+    'div.tt-usedby',
+    {},
+    h('span.tt-type-label', {}, `${label} (${ids.length})`),
+    h(
+      'ul.tt-usedby-list',
+      {},
+      shown.map((id) => {
+        const r = recordById(id);
+        return h('li', {}, r?.group ? h('span.tt-usedby-group', {}, `${r.group} · `) : null, r?.label ?? id);
+      }),
+      ids.length > shown.length ? h('li.tt-usedby-more', {}, `and ${ids.length - shown.length} more`) : null,
+    ),
+  );
+}
 
 class Tooltip {
   constructor(el) {
     this.el = el;
   }
 
-  show(attrs, event) {
+  /** `pinned`: the D popup (placed by the caller with place(), with a hint on how to close it). */
+  show(attrs, event, { pinned = false } = {}) {
     if (!attrs?.length) return this.hide();
+    this.pinned = pinned;
     const parts =
       attrs.length === 1
         ? this.#detail(attrs[0])
@@ -1000,9 +1338,17 @@ class Tooltip {
               ),
             ),
           ];
-    this.el.replaceChildren(...parts.filter(Boolean));
+    const hint = pinned ? h('div.tt-hint', {}, h('kbd', {}, 'D'), ' or ', h('kbd', {}, 'Esc'), ' to close') : null;
+    this.el.replaceChildren(...[...parts, hint].filter(Boolean));
+    this.el.classList.toggle('pinned', pinned);
     this.el.hidden = false;
     if (event) this.move(event);
+  }
+
+  place(x, y) {
+    const { innerWidth: W, innerHeight: H } = window;
+    const r = this.el.getBoundingClientRect();
+    this.el.style.transform = `translate(${Math.max(8, Math.min(x, W - r.width - 8))}px, ${Math.max(8, Math.min(y, H - r.height - 8))}px)`;
   }
 
   #detail(attr) {
@@ -1016,28 +1362,22 @@ class Tooltip {
         s.status !== 'ok' ? h('span.tt-bad', {}, ` — ${s.status.replace('_', ' ')}`) : null,
       ),
     );
+    // Order (user decision): value + type, who uses it, its review state, and only then the note / logic.
+    const byId = (id) => this.record?.(id);
     return [
       h('div.tt-head', {}, h('strong', {}, attr.name), h('span.status-badge', { class: `status-badge status-${attr.status}` }, STATUS_LABEL[attr.status])),
-      h('div.tt-value', {}, formatValue(attr)),
-      attr.spec ? h('div.tt-type', {}, h('span.tt-type-label', {}, 'type'), describeType(attr.spec)) : null,
+      h('div.tt-value-row', {}, h('span.tt-value', {}, formatValue(attr)), attr.spec ? h('span.tt-value-type', {}, describeType(attr.spec)) : null),
       attr.value !== null && attr.value !== undefined && typeof attr.value === 'object'
         ? h('pre.tt-raw', {}, JSON.stringify(attr.value))
         : null,
-      attr.note ? h('div.tt-note', {}, h('span.tt-note-label', {}, 'Note / logic'), attr.note) : null,
       attr.isClaim
-        ? h('div.tt-type', {}, h('span.tt-type-label', {}, 'used by'), usedByText(attr.uses.map((a) => this.recordLabel?.(a.recordId) ?? a.recordId)))
-        : attr.claim
-          ? h(
-              'div.tt-type',
-              {},
-              h('span.tt-type-label', {}, 'claim'),
-              attr.sharedWith?.length
-                ? `${attr.claim}, shared with ${attr.sharedWith.length} other record${attr.sharedWith.length > 1 ? 's' : ''}`
-                : attr.claim,
-            )
+        ? usedByList('used by', attr.uses.map((a) => a.recordId), byId)
+        : attr.sharedWith?.length
+          ? usedByList('value shared with', attr.sharedWith, byId)
           : null,
-      attr.issues?.length ? h('ul.tt-issues', {}, attr.issues.map((i) => h('li', {}, i))) : null,
       ...(this.extras?.(attr) ?? []),
+      attr.note ? h('div.tt-note', {}, h('span.tt-note-label', {}, 'Note / logic'), attr.note) : null,
+      attr.issues?.length ? h('ul.tt-issues', {}, attr.issues.map((i) => h('li', {}, i))) : null,
       attr.checks?.length
         ? h(
             'ul.tt-checks',
@@ -1047,12 +1387,15 @@ class Tooltip {
             ),
           )
         : null,
+      !attr.isClaim && attr.claim ? h('div.tt-type', {}, h('span.tt-type-label', {}, 'claim'), attr.claim) : null,
       sources.length ? h('ul.tt-sources', {}, sources) : null,
     ];
   }
 
   showCheck(def, res, event) {
     if (!def || !res) return this.hide();
+    this.pinned = false;
+    this.el.classList.remove('pinned');
     const sources = (def.sources ?? []).map((s) =>
       h(
         'li',
@@ -1079,7 +1422,7 @@ class Tooltip {
   }
 
   move(e) {
-    if (this.el.hidden) return;
+    if (this.el.hidden || this.pinned) return;
     const pad = 14;
     const { innerWidth: W, innerHeight: H } = window;
     const r = this.el.getBoundingClientRect();
@@ -1092,5 +1435,6 @@ class Tooltip {
 
   hide() {
     this.el.hidden = true;
+    this.pinned = false;
   }
 }
