@@ -7,10 +7,42 @@ it must be easy to audit and verify whether the data is correctly sourced by som
 
 ## Install
 
-Requires Docker OR Node ≥ 20 (`nvm install 26 && nvm use`), then `npm install` in this repo.
+The CLI and the viewer run on Node or in Docker. Pick one; both read the same `extractions/` folder.
 
-**As a Claude Code skill (recommended).** Link it into your personal skills so `/ai-extractor`
-works in every project:
+### Node
+
+Needs Node ≥ 20 (`nvm install 26 && nvm use`). Run `npm install` in this repo, then `node main.js`
+starts the viewer. In another project, `npm i -D /path/to/ai-extractor` (or a git URL) gives you
+`npx ai-extractor …`.
+
+### Docker
+
+You don't need Node for this. The image holds the CLI and the viewer but no extraction data, so mount your
+`extractions/` folder. The PDFs and `audit.jsonl` live there, and the viewer writes verdicts there.
+
+```bash
+AI_EXTRACTOR_REVIEWER="Your Name" HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose up --build
+# → http://localhost:4317/
+```
+
+Without compose:
+
+```bash
+docker build -t ai-extractor .
+docker run --rm -p 127.0.0.1:4317:4317 -v "$PWD/extractions:/extractions" \
+  -e AI_EXTRACTOR_REVIEWER="Your Name" --user "$(id -u):$(id -g)" ai-extractor
+docker run --rm -v "$PWD/extractions:/extractions" ai-extractor list   # any CLI command
+```
+
+Every verdict is stamped with `AI_EXTRACTOR_REVIEWER`. The container has no git name to fall back on, so
+without it verdicts would be signed by the container user, and compose refuses to start. Keep the port on
+`127.0.0.1`. The viewer only saves verdicts when the browser reaches it as `localhost` or an IP address
+(a guard against DNS rebinding).
+
+### Claude Code skill
+
+The skill uses the Node CLI, or the Docker image when Node isn't available. Link it into your personal
+skills so `/ai-extractor` works in every project:
 
 ```bash
 ln -s "$(pwd)/skills/ai-extractor" ~/.claude/skills/ai-extractor
@@ -22,30 +54,6 @@ Or install it as a plugin (`.claude-plugin/` is included):
 /plugin marketplace add /path/to/ai-extractor
 /plugin install ai-extractor@ai-extractor
 ```
-
-**As a CLI/library in a project:** `npm i -D /path/to/ai-extractor` (or a git URL), then
-`npx ai-extractor …`.
-
-**With Docker (viewer + CLI, no Node needed).** Extraction data isn't in the image. Mount your
-`extractions/` folder (the PDFs and `audit.jsonl` live there, and verdicts are written there):
-
-```bash
-AI_EXTRACTOR_REVIEWER="Your Name" HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose up --build
-# → http://localhost:4317/
-```
-
-Or without compose:
-
-```bash
-docker build -t ai-extractor .
-docker run --rm -p 127.0.0.1:4317:4317 -v "$PWD/extractions:/extractions" \
-  -e AI_EXTRACTOR_REVIEWER="Your Name" --user "$(id -u):$(id -g)" ai-extractor
-docker run --rm -v "$PWD/extractions:/extractions" ai-extractor list   # any CLI command
-```
-
-`AI_EXTRACTOR_REVIEWER` is stamped on every verdict. Without it the container has no git name and
-verdicts would be signed by the container user, so compose refuses to start. Keep the port on `127.0.0.1`.
-Saving verdicts only works when the browser reaches the viewer as `localhost` or an IP (DNS-rebinding guard).
 
 ## Use
 
@@ -61,6 +69,8 @@ Then review:
 npx ai-extractor serve            # or: node /path/to/ai-extractor/bin/ai-extractor.js serve
 # in this repo: node main.js
 ```
+
+With Docker, use the `docker compose` or `docker run` command from [Install](#docker).
 
 ### CLI
 
