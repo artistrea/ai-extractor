@@ -232,6 +232,13 @@ Otherwise the claim or use is `outdated`:
   reopens that use. When two claims read the same words differently, which reading the record takes is part
   of the use.
 - Verdicts are matched by fingerprint, so an agent renaming a claim without changing it keeps its verdicts.
+- **What changed.** Each verdict (except `cleared`) also stores `reviewed`, a snapshot of what was judged (the
+  fingerprint's input, plus the claim's status and the use's value). The server takes it from its own copy of
+  the extraction, never from the request. When a claim or use is `outdated`, the review lists the differences
+  between that snapshot and the current version: value, status, note, declared flags, citations, contexts,
+  field declaration, or for a use the record, value words and context words (`review.changes`, from
+  `src/changes.js`). The viewer's tooltip shows them as before → after. Verdicts recorded before this existed
+  are still `outdated`, with `changes: null` ("no details").
 
 Verdicts are appended to `extractions/<slug>/audit.jsonl`, one JSON event per line, and are never
 rewritten:
@@ -297,8 +304,6 @@ Planned, not built yet:
     (recorded as an event, like **Editing in the viewer** above).
   - Move the marker legend from the end of the scroll to an overlay at the bottom left of the PDF, with a
     semi-transparent background.
-  - For attributes in the *changed* state, show exactly what changed between the reviewed version and the
-    current one (value, citations, note, status).
 - **Caller-chosen locations.** Let the caller say where extraction files are written (`prepare`, `validate`)
   and where they are read from (`serve`, `export`, `list`…), separately and per call, from both the CLI and
   the library API. Today one root (`--dir` / `$AI_EXTRACTOR_DIR` / `./extractions`) does both.

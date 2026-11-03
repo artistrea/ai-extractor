@@ -18,7 +18,7 @@
 // attr: a record's value; attr.claim / attr.sharedWith / attr.fingerprints.{claim,use} / attr.review.{state,claim,use}
 // claim: review.claims[i] + claim.uses (the attrs of every record using it) + claim.review
 
-import { h } from './dom.js';
+import { h, STATUS_LABEL } from './dom.js';
 
 const REVIEW_LABEL = { unreviewed: 'unreviewed', outdated: 'changed', rejected: 'incorrect', confirmed: 'confirmed' };
 const REVIEW_HELP = {
@@ -99,6 +99,42 @@ const useStates = (claim) => (claim.uses ?? []).map((a) => part(a, 'use').state)
 export const claimRowState = (claim) => useStates(claim).reduce(worse, claimPart(claim).state);
 const allConfirmed = (claim) => claimRowState(claim) === 'confirmed';
 
+// What changed since the last verdict (p.changes, from src/changes.js; null = verdict predates change tracking).
+const shownValue = (c, v) => (v === null ? 'none' : c.what === 'status' ? (STATUS_LABEL[v] ?? v) : v);
+function changeList(changes) {
+  if (changes === null || changes === undefined) return h('div.tt-changes-none', {}, 'No details: this verdict was recorded before changes were tracked.');
+  return h(
+    'ul.tt-changes',
+    {},
+    changes.map((c) =>
+      h(
+        'li',
+        {},
+        h('span.tt-change-label', {}, `${c.label}: `),
+        c.removed
+          ? [
+              ...c.removed.map((x) => h('div.tt-change-removed', {}, `− ${x}`)),
+              ...c.added.map((x) => h('div.tt-change-added', {}, `+ ${x}`)),
+            ]
+          : c.note
+            ? c.note
+            : [h('del.tt-change-before', {}, shownValue(c, c.before)), ' → ', h('ins.tt-change-after', {}, shownValue(c, c.after))],
+      ),
+    ),
+  );
+}
+/** Plain-text version, for title attributes. */
+const changeText = (changes) =>
+  !changes
+    ? 'Changed after it was reviewed.'
+    : changes
+        .map((c) =>
+          c.removed
+            ? `${c.label}: ${[...c.removed.map((x) => `− ${x}`), ...c.added.map((x) => `+ ${x}`)].join('; ')}`
+            : c.note ? `${c.label}: ${c.note}` : `${c.label}: ${shownValue(c, c.before)} → ${shownValue(c, c.after)}`,
+        )
+        .join('\n');
+
 /** One tooltip line about the claim or the use. */
 function reviewLine(prefix, p) {
   const lead = prefix ? `${prefix}: ` : '';
@@ -109,7 +145,12 @@ function reviewLine(prefix, p) {
   }
   if (p.state === 'outdated') {
     const last = p.history.filter((x) => !x.legacy && x.verdict !== 'cleared').at(-1);
-    return h('div.tt-review-part.review-outdated', {}, `${lead}changed since ${last.by ?? 'someone'} marked it ${last.verdict} (${when(last.at)})`);
+    return h(
+      'div.tt-review-part.review-outdated',
+      {},
+      `${lead}changed since ${last.by ?? 'someone'} marked it ${last.verdict} (${when(last.at)})`,
+      changeList(p.changes),
+    );
   }
   const l = p.latest;
   return h(
@@ -273,7 +314,7 @@ const verdictAction = {
     const v = verdictOf(attr, 'use');
     const u = part(attr, 'use');
     const ro = api.session.readOnly;
-    const note = u.state === 'outdated' ? h('span.use-note', { title: REVIEW_HELP.outdated }, '↻ changed') : u.latest?.comment ? h('span.use-note', { title: u.latest.comment }, `“${u.latest.comment}”`) : null;
+    const note = u.state === 'outdated' ? h('span.use-note', { title: `Changed since it was reviewed:\n${changeText(u.changes)}` }, '↻ changed') : u.latest?.comment ? h('span.use-note', { title: u.latest.comment }, `“${u.latest.comment}”`) : null;
     return h(
       'span.use-controls',
       {},

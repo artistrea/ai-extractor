@@ -19,6 +19,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 import { FILES } from './store.js';
+import { describeChanges } from './changes.js';
 export const AUDIT_FILE = FILES.audit;
 export const AUDIT_VERSION = 2;
 /** Review states (of a claim, a use, and combined per attribute), in display order. */
@@ -44,6 +45,8 @@ export function canonicalJson(value) {
 }
 
 const sha = (data) => crypto.createHash('sha256').update(canonicalJson(data)).digest('hex');
+/** Fingerprint of a basis from claimBasis / useBasis. */
+export const fingerprintOf = sha;
 
 /**
  * Identity of a claim as a reviewer judged it ("this value is correctly read and interpreted from these
@@ -51,8 +54,12 @@ const sha = (data) => crypto.createHash('sha256').update(canonicalJson(data)).di
  * cites, its field declaration and the PDF. Deliberately *not* who uses it: adding a record that uses a
  * confirmed claim creates a new unreviewed use, it doesn't reopen the claim.
  */
-export function claimFingerprint({ documentSha256, field, claim, contexts }) {
-  return sha({ v: 2, kind: 'claim', document: documentSha256 ?? null, field: field ?? null, claim, contexts: contexts ?? [] });
+export function claimFingerprint(input) {
+  return sha(claimBasis(input));
+}
+/** What a claim fingerprint hashes (also stored in verdicts, so a changed claim can show what changed). */
+export function claimBasis({ documentSha256, field, claim, contexts }) {
+  return { v: 2, kind: 'claim', document: documentSha256 ?? null, field: field ?? null, claim, contexts: contexts ?? [] };
 }
 
 /**
@@ -62,8 +69,22 @@ export function claimFingerprint({ documentSha256, field, claim, contexts }) {
  * pointing a record at another cell reopens that use. When several claims read the same words differently,
  * `location.reading` says which reading the record takes.
  */
-export function useFingerprint({ documentSha256, record, field, location }) {
-  return sha({ v: 2, kind: 'use', document: documentSha256 ?? null, record, field, location });
+export function useFingerprint(input) {
+  return sha(useBasis(input));
+}
+/** What a use fingerprint hashes. */
+export function useBasis({ documentSha256, record, field, location }) {
+  return { v: 2, kind: 'use', document: documentSha256 ?? null, record, field, location };
+}
+
+/**
+ * Attach what a reviewer sees of a claim or use (`{ basis, status? }`) without serializing it: the server
+ * copies it into each verdict as `reviewed`, and the fold diffs it against the current one when the target is
+ * outdated (src/changes.js). Non-enumerable, so review.json and API responses don't carry it.
+ */
+export function attachSnapshot(target, snapshot) {
+  Object.defineProperty(target, 'snapshot', { value: snapshot, enumerable: false, configurable: true });
+  return target;
 }
 
 // ---------------------------------------------------------------- event types
@@ -77,24 +98,35 @@ function resolveTarget(review, target) {
   if (target && typeof target.claim === 'string') {
     const claim = review.claims?.find((c) => c.id === target.claim);
     if (!claim) throw new AuditError(404, `No claim "${target.claim}"`);
-    return { target: { claim: claim.id }, fingerprint: claim.fingerprint };
+    return { target: { claim: claim.id }, fingerprint: claim.fingerprint, snapshot: claim.snapshot };
   }
   const use = target?.use;
   if (use && typeof use.record === 'string' && typeof use.field === 'string') {
     const attr = review.records.find((r) => r.id === use.record)?.attributes.find((a) => a.id === use.field);
     if (!attr) throw new AuditError(404, `Record "${use.record}" has no value for "${use.field}"`);
-    return { target: { use: { record: use.record, field: use.field } }, fingerprint: attr.fingerprints.use };
+    return { target: { use: { record: use.record, field: use.field } }, fingerprint: attr.fingerprints.use, snapshot: attr.snapshot };
   }
   throw new AuditError(400, '"target" must be { claim: id } or { use: { record, field } }');
 }
 
-/** State from a target's history (each entry: verdict, current = on the current fingerprint, legacy). */
-function stateOf(history) {
+/**
+ * State from a target's history (each entry: verdict, current = on the current fingerprint, legacy).
+ * When outdated, `changes` lists what differs between the last reviewed version and `snapshot` (the current
+ * one), or is null when that verdict predates snapshots.
+ */
+function stateOf(history, kind, snapshot) {
   const latest = history.filter((x) => x.current).at(-1);
   if (latest && latest.verdict !== 'cleared') return { state: latest.verdict === 'correct' ? 'confirmed' : 'rejected', latest };
-  if (history.some((x) => !x.current && !x.legacy && x.verdict !== 'cleared')) return { state: 'outdated', latest: null };
+  const last = history.filter((x) => !x.current && !x.legacy && x.verdict !== 'cleared').at(-1);
+  if (last) {
+    const reviewed = REVIEWED.get(last);
+    const changes = reviewed && snapshot ? describeChanges(kind, reviewed, snapshot) : null;
+    return { state: 'outdated', latest: null, changes };
+  }
   return { state: 'unreviewed', latest: null };
 }
+// History entries → the snapshot their event was recorded on (kept off the entries, which are serialized).
+const REVIEWED = new WeakMap();
 
 const entry = (e, current, legacy = false) => ({
   verdict: e.verdict,
@@ -107,7 +139,7 @@ const entry = (e, current, legacy = false) => ({
 
 const verdict = {
   accept(input, { review }) {
-    const { target, fingerprint } = resolveTarget(review, input.target);
+    const { target, fingerprint, snapshot } = resolveTarget(review, input.target);
     if (!VERDICTS.includes(input.verdict)) throw new AuditError(400, `"verdict" must be one of ${VERDICTS.join(', ')}`);
     if (input.fingerprint !== fingerprint) {
       throw new AuditError(409, 'This value changed since the page was loaded. Reload and review it again.');
@@ -116,7 +148,9 @@ const verdict = {
       throw new AuditError(400, '"comment" must be a string');
     }
     const comment = input.comment?.trim() ? input.comment.trim().slice(0, MAX_COMMENT) : undefined;
-    return { target, fingerprint, verdict: input.verdict, comment };
+    // What the reviewer judged, taken from the server's copy (never from the request); "cleared" judges nothing.
+    const reviewed = input.verdict !== 'cleared' ? snapshot : undefined;
+    return { target, fingerprint, verdict: input.verdict, comment, reviewed };
   },
 
   // A verdict counts while its fingerprint is current (matched by fingerprint, so renaming a claim keeps it);
@@ -141,11 +175,14 @@ const verdict = {
     const historyFor = (fingerprint, sameTarget, legacyEvents = []) => {
       const current = byFingerprint.get(fingerprint) ?? [];
       const list = [...new Set([...current, ...sameTarget, ...legacyEvents])].sort((a, b) => order.get(a) - order.get(b));
-      return list.map((e) => {
+      const history = list.map((e) => {
         seen.add(e);
         const isLegacy = legacyEvents.includes(e);
-        return entry(e, !isLegacy && e.fingerprint === fingerprint, isLegacy);
+        const x = entry(e, !isLegacy && e.fingerprint === fingerprint, isLegacy);
+        if (e.reviewed) REVIEWED.set(x, e.reviewed);
+        return x;
       });
+      return history;
     };
 
     const zero = () => Object.fromEntries(REVIEW_STATES.map((s) => [s, 0]));
@@ -153,7 +190,7 @@ const verdict = {
     const claimReview = new Map();
     for (const c of review.claims ?? []) {
       const history = historyFor(c.fingerprint, (byClaimId.get(c.id) ?? []).filter((e) => e.fingerprint !== c.fingerprint));
-      c.review = { ...stateOf(history), history };
+      c.review = { ...stateOf(history, 'claim', c.snapshot), history };
       claimReview.set(c.id, c.review);
       counts.claims[c.review.state]++;
     }
@@ -162,7 +199,7 @@ const verdict = {
         const fp = a.fingerprints.use;
         const k = useKey(r.id, a.id);
         const history = historyFor(fp, (byUse.get(k) ?? []).filter((e) => e.fingerprint !== fp), legacy.get(k) ?? []);
-        const use = { ...stateOf(history), history };
+        const use = { ...stateOf(history, 'use', a.snapshot), history };
         const claim = claimReview.get(a.claim) ?? { state: 'unreviewed', latest: null, history: [] };
         a.review = { state: combineStates(claim.state, use.state), claim, use };
         counts.uses[use.state]++;

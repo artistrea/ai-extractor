@@ -75,6 +75,11 @@ Decisions made with the user while planning; keep them unless the user changes t
   Record view: `y` = claim + use correct (skips confirmed parts), `n` = value incorrect (all records), `r` = wrong for
   this record. User asked to keep the UI uncluttered: one combined badge per row; the tooltip splits value/record
   only when they differ.
+- **What changed** (done 2026-11-02, README roadmap item): verdicts store `reviewed` (fingerprint basis +
+  display-only claim status / use value, attached non-enumerably as `.snapshot` in validate via `attachSnapshot`,
+  copied by the server in `accept`, never taken from the request). For `outdated` parts the fold adds
+  `changes` (`describeChanges` in `src/changes.js`, browser-safe; null for older verdicts). Viewer tooltip lists
+  them (`changeList` in `viewer/actions.js`). A use only shows a value change when it points at another claim.
 - **Viewer views** (phase 3 done 2026-11-02): *by source* (default; claims in page order, selected claim lists its
   records with ✓/✗; keys `y` value correct, `n` value incorrect, `a` correct for every record) and *by record*.
   User asked for easy switching: toolbar tabs + `V`, selection follows (`switchView` in `viewer/review.js`), URL

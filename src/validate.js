@@ -17,7 +17,7 @@ import { normalizeText, compactText, valueAppearsIn } from './text.js';
 import { literalParts } from './types.js';
 import { compileField, checkFieldValue } from './schema.js';
 import { compileChecks, runChecks, describeCheck, CHECK_STATUSES } from './checks.js';
-import { claimFingerprint, useFingerprint, applyAudit, readAudit, canonicalJson } from './audit.js';
+import { claimBasis, useBasis, fingerprintOf, attachSnapshot, applyAudit, readAudit, canonicalJson } from './audit.js';
 
 export const REVIEW_VERSION = 4;
 export const ROLES = ['value', 'context'];
@@ -344,7 +344,9 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
   const citedContexts = (sources) => arr(sources).filter((s) => isObj(s) && 'context' in s).map((s) => contexts.get(s.context)?.raw ?? null);
   for (const c of claims.values()) {
     const { id: _id, ...body } = c.raw;
-    c.fingerprint = claimFingerprint({ documentSha256: docSha, field: rawFields.get(c.field), claim: body, contexts: citedContexts(c.raw.sources) });
+    const basis = claimBasis({ documentSha256: docSha, field: rawFields.get(c.field), claim: body, contexts: citedContexts(c.raw.sources) });
+    c.fingerprint = fingerprintOf(basis);
+    c.basis = basis;
     const { sources: _s, ...reading } = body;
     c.location = {
       valueWords: c.valueWords,
@@ -363,7 +365,10 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
     };
     r.attributes = r.attributes.map((a) => {
       const c = claims.get(a.claim);
-      return {
+      const basis = useBasis({ documentSha256: docSha, record, field: a.id, location: c.location });
+      // Not hashed, only shown when the use changed: which claim and value the record took.
+      const snapshot = { basis, claim: c.id, value: c.value, field: rawFields.get(a.id) ?? null };
+      return attachSnapshot({
         id: a.id,
         claim: c.id,
         sharedWith: c.usedBy.filter((x) => x !== r.id),
@@ -377,9 +382,9 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
         ...(a.checks ? { checks: a.checks } : {}),
         fingerprints: {
           claim: c.fingerprint,
-          use: useFingerprint({ documentSha256: docSha, record, field: a.id, location: c.location }),
+          use: fingerprintOf(basis),
         },
-      };
+      }, snapshot);
     });
   }
   for (const c of claims.values()) if (!c.usedBy.length) warnings.push(`claim "${c.id}" is not used by any record`);
@@ -428,7 +433,8 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
       ...c.source,
       issues: c.issues,
     })),
-    claims: [...claims.values()].map(({ raw, valueWords, location, ...c }) => c),
+    // The status is not hashed (it follows from what is), but shown when a claim changed.
+    claims: [...claims.values()].map(({ raw, valueWords, location, basis, ...c }) => attachSnapshot(c, { basis, status: c.status })),
     records: live.map(({ raw, ...r }) => r),
   };
   applyAudit(review, events);

@@ -262,6 +262,10 @@ test('"correct" in the record view = a batch (claim + use); fixing the value reo
   assert.equal(claimOf(review, 'h').review.state, 'outdated');
   assert.equal(attrOf(review, 'r1', 'a').review.use.state, 'confirmed');
   assert.equal(attrOf(review, 'r1', 'a').review.state, 'outdated');
+  // …and says exactly what changed since the verdict.
+  assert.deepEqual(claimOf(review, 'h').review.changes, [{ what: 'note', label: 'Note / logic', before: null, after: 'checked the header again' }]);
+  assert.deepEqual(attrOf(review, 'r1', 'a').review.claim.changes, claimOf(review, 'h').review.changes);
+  assert.ok(!('snapshot' in JSON.parse(JSON.stringify(claimOf(review, 'h')))), 'snapshots are not serialized');
 
   // A stale page can't confirm the new version.
   assert.equal((await post(onClaim(stale, 'h', 'correct'))).status, 409);
@@ -269,6 +273,37 @@ test('"correct" in the record view = a batch (claim + use); fixing the value reo
   review = await current();
   assert.equal(attrOf(review, 'r1', 'a').review.state, 'confirmed');
   assert.equal(claimOf(review, 'h').review.history.length, 2);
+});
+
+test('a changed claim or use lists what changed since it was reviewed', async () => {
+  await writeExtraction(extraction());
+  let review = await current();
+  assert.equal((await post({ events: [onClaim(review, 'p2', 'correct'), onUse(review, 'r2', 'b', 'correct')] })).status, 200);
+  const line = JSON.parse((await fs.readFile(path.join(root, 'demo', AUDIT_FILE), 'utf8')).trim().split('\n').at(-1));
+  assert.deepEqual(line.reviewed.basis.location.valueWords, ['p1:9'], 'the server stores what was judged');
+
+  await writeExtraction(
+    extraction((d) => {
+      Object.assign(d.claims[2], { value: 47, note: 'rounded up', sources: [{ words: 'p1:10', quote: '46' }, { context: 'row.p' }] });
+      d.fields[1].unit = 'dBm';
+    }),
+  );
+  review = await current();
+  const byWhat = (list) => Object.fromEntries(list.map((c) => [c.what, c]));
+  const claim = byWhat(claimOf(review, 'p2').review.changes);
+  assert.deepEqual(Object.keys(claim).sort(), ['citations', 'note', 'status', 'unit', 'value']);
+  assert.deepEqual([claim.value.before, claim.value.after], ['46', '47 dBm']);
+  assert.deepEqual([claim.status.before, claim.status.after], ['literal', 'interpreted']);
+  assert.deepEqual(claim.citations, { what: 'citations', label: 'Citations', removed: ['value: p1:9 “46”'], added: ['value: p1:10 “46”'] });
+  const use = byWhat(attrOf(review, 'r2', 'b').review.use.changes);
+  assert.deepEqual([use['value-words'].before, use['value-words'].after], ['p1:9', 'p1:10']);
+
+  // Verdicts recorded before snapshots existed: outdated, without details.
+  const fp = claimOf(review, 'h').fingerprint;
+  const { review: r } = buildReview(wordsDoc, extraction());
+  applyAudit(r, [{ type: 'verdict', target: { claim: 'h' }, fingerprint: 'old-' + fp, verdict: 'correct' }]);
+  assert.equal(claimOf(r, 'h').review.state, 'outdated');
+  assert.equal(claimOf(r, 'h').review.changes, null);
 });
 
 test('refuses bad, cross-origin and read-only writes; a batch is all-or-nothing', async () => {

@@ -368,6 +368,14 @@ kbd {
 .tt-review-part.review-rejected { color: #ffa8a8; }
 .tt-review-part.review-confirmed { color: #8ce99a; }
 .tt-review-comment { color: #f1f3f5; font-style: italic; }
+.tt-changes { list-style: none; margin: 3px 0 2px; padding: 0 0 0 8px; border-left: 2px solid #5c4a2e; color: #e9ecef; }
+.tt-changes li { margin: 2px 0; overflow-wrap: anywhere; }
+.tt-change-label { color: #ced4da; }
+.tt-change-before, .tt-change-removed { color: #ffa8a8; }
+.tt-change-before { text-decoration: line-through; }
+.tt-change-after, .tt-change-added { color: #8ce99a; text-decoration: none; }
+.tt-change-removed, .tt-change-added { padding-left: 6px; }
+.tt-changes-none { color: #adb5bd; font-style: italic; }
 
 .reviewer { font-size: 12px; color: #ced4da; align-self: center; padding: 0 6px; }
 .card-review { display: inline-flex; align-items: center; gap: 6px; }
