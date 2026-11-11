@@ -5,8 +5,21 @@
 
 import * as pdfjsLib from '/pdfjs/build/pdf.mjs';
 import { h } from './dom.js';
+import { frozen } from './data.js';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdfjs/build/pdf.worker.mjs';
+pdfjsLib.GlobalWorkerOptions.workerSrc = frozen?.workerSrc ?? '/pdfjs/build/pdf.worker.mjs';
+
+// pdf.js fetches these only for some PDFs (non-embedded standard fonts, CJK cmaps, JPX/JBIG2 images, ICC colors).
+// A frozen export doesn't carry them: pdf.js falls back to system fonts / its JS decoders.
+const ASSETS = frozen
+  ? {}
+  : {
+      cMapUrl: '/pdfjs/cmaps/',
+      cMapPacked: true,
+      standardFontDataUrl: '/pdfjs/standard_fonts/',
+      wasmUrl: '/pdfjs/wasm/',
+      iccUrl: '/pdfjs/iccs/',
+    };
 
 export class PdfView {
   /** @param {HTMLElement} container scrollable element */
@@ -24,15 +37,9 @@ export class PdfView {
     this.resizeObserver = new ResizeObserver(() => this.#relayout());
   }
 
-  async load(url) {
-    const task = pdfjsLib.getDocument({
-      url,
-      cMapUrl: '/pdfjs/cmaps/',
-      cMapPacked: true,
-      standardFontDataUrl: '/pdfjs/standard_fonts/',
-      wasmUrl: '/pdfjs/wasm/',
-      iccUrl: '/pdfjs/iccs/',
-    });
+  /** @param {string|Uint8Array} source URL or the PDF's bytes */
+  async load(source) {
+    const task = pdfjsLib.getDocument({ ...(typeof source === 'string' ? { url: source } : { data: source }), ...ASSETS });
     this.doc = await task.promise;
     for (let n = 1; n <= this.doc.numPages; n++) {
       const proxy = await this.doc.getPage(n);

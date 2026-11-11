@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fixturePdf } from './fixtures/make-pdf.js';
 import { prepare, startServer } from '../src/index.js';
 import { fromAttributes } from './helpers/attributes.js';
@@ -68,6 +70,35 @@ test('exports typed data and serves the shared type helpers', async () => {
   const schema = await (await get('/api/reviews/demo/export.schema.json')).json();
   assert.deepEqual(schema.properties.records.items.properties.values.properties.a.anyOf, [{ type: 'number', minimum: 0 }, { type: 'null' }]);
   assert.equal((await get('/lib/types.js')).status, 200);
+});
+
+test('exports a frozen, self-contained HTML review', async () => {
+  const res = await get('/api/reviews/demo/export.html');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-disposition'), /demo\.html/);
+  const html = await res.text();
+  // Nothing is loaded from the server: no stylesheet link, no module src, no API or file URLs left.
+  assert.doesNotMatch(html, /<link rel="stylesheet"|<script[^>]*\bsrc=|\/api\/|\/files\//);
+  const script = (id) => new RegExp(`<script[^>]*id="${id}">([^<]*)</script>`).exec(html)[1];
+  const meta = JSON.parse(script('ai-extractor-meta'));
+  assert.equal(meta.slug, 'demo');
+  const pdf = Buffer.from(script('ai-extractor-pdf'), 'base64');
+  assert.deepEqual(pdf, await fs.readFile(path.join(tmp, 'extractions', 'demo', 'source.pdf')));
+  assert.equal(meta.pdf.sha256, crypto.createHash('sha256').update(pdf).digest('hex'));
+  const data = JSON.parse(script('ai-extractor-data'));
+  const gunzip = (b64) => zlib.gunzipSync(Buffer.from(b64, 'base64')).toString('utf8');
+  const review = JSON.parse(gunzip(data.review));
+  assert.equal(review.title, 'Demo');
+  assert.equal(review.records[0].attributes[0].value, 30);
+  assert.match(gunzip(data.exports.csv), /30/);
+  assert.ok(data.modules['ai-extractor/app.js'] && data.modules['ai-extractor/types.js'] && data.modules.pdfjs && data.worker);
+  // Blob URLs can't resolve relative or absolute paths: every viewer import must be a bare name from the import map.
+  for (const [name, b64] of Object.entries(data.modules)) {
+    if (name === 'pdfjs') continue;
+    for (const [, spec] of gunzip(b64).matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)) {
+      assert.ok(spec === 'pdfjs' || spec in data.modules, `${name} imports ${spec}`);
+    }
+  }
 });
 
 test('rejects path traversal and bad slugs', async () => {

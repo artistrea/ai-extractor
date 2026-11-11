@@ -4,8 +4,10 @@
 import { h, clear, getJson, STATUSES, STATUS_LABEL } from './dom.js';
 import { renderReview } from './review.js';
 import { applyTextSize, textSizeControls } from './textsize.js';
+import { frozen } from './data.js';
 
 applyTextSize();
+if (frozen) document.querySelector('#topbar .brand').href = `#/r/${encodeURIComponent(frozen.meta.slug)}`;
 
 const app = document.getElementById('app');
 const ui = { crumb: document.getElementById('crumb'), toolbar: document.getElementById('toolbar') };
@@ -20,6 +22,11 @@ async function route() {
   document.getElementById('arrow-layer').replaceChildren();
 
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+  // A frozen export holds one review: there is no list to go back to.
+  if (frozen && !(['r', 's'].includes(parts[0]) && parts[1] === frozen.meta.slug)) {
+    location.replace(`#/r/${encodeURIComponent(frozen.meta.slug)}`);
+    return;
+  }
   try {
     if (parts[0] === 'r' && parts[1]) {
       document.body.classList.add('mode-review');

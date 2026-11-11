@@ -7,6 +7,7 @@ export { createServer, startServer } from './server.js';
 export { FILES, defaultRoot, listSlugs, slugify, isValidSlug, extractionDir } from './store.js';
 export { normalizeText, numbersIn, valueAppearsIn } from './text.js';
 export { exportData, exportCsv, exportSchema } from './export.js';
+export { exportHtml } from './export-html.js';
 export { DEFS, shapeOf, literalParts, rangeIssues, formatValue, describeType, columnsFor, isValidUnit } from './types.js';
 export { compileField, checkFieldValue, createAjv, loadDefs, formatErrors } from './schema.js';
 export { parse as parseExpr, analyze as analyzeExpr, evaluate as evaluateExpr, render as renderExpr, ExprError, FUNCTIONS } from './expr.js';

@@ -110,6 +110,14 @@ Decisions made with the user while planning; keep them unless the user changes t
   whole note matters more than the table under it. Popup order (user decision): name + status · value with type on the
   far right · used by (one record per line) · review state · note / logic · issues, checks, claim id, sources. `D`
   placement avoids the union of the value's markers on that page (below, above, right, left, else least overlap).
+- **Frozen HTML export** (done 2026-11-04): `export --format html` / `GET /api/reviews/<slug>/export.html` / toolbar
+  HTML button → one read-only file built by `src/export-html.js` from `viewer/index.html`. **The PDF is always
+  embedded** (user decision: sharing the review means sharing the PDF), base64 (raw-byte windows-1252 trick rejected
+  as fragile); viewer modules, pdf.js, review JSON and JSON/CSV/Schema exports are gzip+base64, unpacked with
+  `DecompressionStream` into blob URLs + an import map (imports rewritten to bare `ai-extractor/<file>.js` / `pdfjs`;
+  an unknown import makes the export throw). The viewer reads server-or-frozen data only through `viewer/data.js`
+  (`frozen`, `loadReview`, `loadSession`, `pdfSource`, `exportHref`). From file:// Chrome refuses the blob worker and
+  pdf.js uses its fake (main-thread) worker; expected.
 - pdf.js 6 removed `PageViewport.convertToViewportRectangle`; use `convertToViewportPoint` on two corners.
 - **Values are typed** (user request, 2026-11-02: string values would need another stochastic pass
   before use in simulations). `extraction.json` declares `fields` once as `{ id, name, description?, unit?, schema }`;

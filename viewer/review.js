@@ -7,11 +7,12 @@
 // Both views share the PDF pane, markers, arrows, tooltip, menu and keyboard handling: they only differ in
 // which rows they show (`items(state)`), keyed by `id` (claim id, or field id within the record).
 
-import { h, clear, getJson, formatValue, describeType, STATUSES, STATUS_LABEL, STATUS_HELP } from './dom.js';
+import { h, clear, formatValue, describeType, STATUSES, STATUS_LABEL, STATUS_HELP } from './dom.js';
 import { PdfView } from './pdfview.js';
 import { ACTIONS, MENU_ITEMS, SCREEN_KEYS } from './actions.js';
 import { ActionMenu } from './menu.js';
 import { textSizeControls } from './textsize.js';
+import { frozen, loadReview, loadSession, pdfSource, exportHref } from './data.js';
 
 const PALETTE = ['#d9480f', '#1971c2', '#2f9e44', '#9c36b5', '#e8590c', '#0c8599', '#c2255c', '#5c940d', '#6741d9', '#a61e4d'];
 
@@ -25,8 +26,8 @@ const VIEWS = [
 
 export async function renderReview(app, { slug, view: requestedView, recordId, attrId, claimId }, ui) {
   const [review, session] = await Promise.all([
-    getJson(`/api/reviews/${encodeURIComponent(slug)}`),
-    getJson('/api/session').catch(() => ({ reviewer: null, readOnly: true })),
+    loadReview(slug),
+    loadSession(),
   ]);
   document.title = `${review.title} — ai-extractor`;
   const fieldSpecs = new Map((review.fields ?? []).map((f) => [f.id, f]));
@@ -83,11 +84,7 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
   ui.toolbar.replaceChildren(
     viewTabs,
     h('span.tool-sep'),
-    h(
-      'span.reviewer',
-      { title: session.readOnly ? 'Started with --read-only: marking is disabled' : 'Verdicts are recorded under this name (serve --reviewer)' },
-      session.readOnly ? 'read-only' : `reviewing as ${session.reviewer}`,
-    ),
+    reviewerLabel(session),
     h('span.tool-sep'),
     h('button.tool', { title: 'Zoom out (-)', on: { click: () => view.setZoom(view.zoom / 1.2) } }, '−'),
     h('button.tool', { title: 'Fit width (0)', on: { click: () => view.setZoom(1) } }, 'fit'),
@@ -98,9 +95,10 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
       if (tooltip.pinned) placeDetails(ctx);
     }),
     h('span.tool-sep'),
-    h('a.tool', { href: `/api/reviews/${encodeURIComponent(slug)}/export.json`, title: 'Typed values per record (JSON)' }, 'JSON'),
-    h('a.tool', { href: `/api/reviews/${encodeURIComponent(slug)}/export.csv`, title: 'One row per record (CSV)' }, 'CSV'),
-    h('a.tool', { href: `/api/reviews/${encodeURIComponent(slug)}/export.schema.json`, title: 'JSON Schema of the JSON export (generate pydantic/TypeScript types from it)' }, 'Schema'),
+    ...EXPORTS.map(([ext, label, title]) => {
+      const link = exportHref(slug, ext);
+      return link ? h('a.tool', { href: link.href, download: link.download, title }, label) : null;
+    }).filter(Boolean),
   );
 
   const arrows = new Arrows(state, pdfPane, dataPane);
@@ -142,7 +140,7 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
   renderDataPane(ctx);
 
   try {
-    await view.load(`/files/${encodeURIComponent(slug)}/source.pdf`);
+    await view.load(pdfSource(slug));
   } catch (e) {
     pdfPane.replaceChildren(h('p.error', {}, `Could not load the PDF: ${e.message}`));
     return () => {};
@@ -857,6 +855,32 @@ function rerender(ctx) {
   }
   applyHighlight(ctx);
   refreshDetails(ctx);
+}
+
+const EXPORTS = [
+  ['json', 'JSON', 'Typed values per record (JSON)'],
+  ['csv', 'CSV', 'One row per record (CSV)'],
+  ['schema.json', 'Schema', 'JSON Schema of the JSON export (generate pydantic/TypeScript types from it)'],
+  ['html', 'HTML', 'This review as one frozen, read-only HTML file (PDF included) that opens without a server'],
+];
+
+function reviewerLabel(session) {
+  if (frozen) {
+    const m = frozen.meta;
+    const at = new Date(m.exportedAt);
+    const title = [
+      `Frozen copy exported ${at.toLocaleString()}${m.exportedBy ? ` by ${m.exportedBy}` : ''} (${m.tool}).`,
+      'Review states are as they were then; marking is disabled.',
+      `Extraction: ${m.slug}`,
+      `PDF sha256: ${m.pdf.sha256}`,
+    ].join('\n');
+    return h('span.reviewer', { title }, `frozen ${at.toLocaleDateString()}`);
+  }
+  return h(
+    'span.reviewer',
+    { title: session.readOnly ? 'Started with --read-only: marking is disabled' : 'Verdicts are recorded under this name (serve --reviewer)' },
+    session.readOnly ? 'read-only' : `reviewing as ${session.reviewer}`,
+  );
 }
 
 /** What actions get to use (see viewer/actions.js). */

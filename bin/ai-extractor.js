@@ -7,6 +7,8 @@ import { validateExtraction } from '../src/validate.js';
 import { findText } from '../src/find.js';
 import { formatValue } from '../src/types.js';
 import { exportData, exportCsv, exportSchema } from '../src/export.js';
+import { exportHtml } from '../src/export-html.js';
+import { defaultReviewer } from '../src/audit.js';
 import fs from 'node:fs/promises';
 import { startServer } from '../src/server.js';
 import { FILES, defaultRoot, listSlugs, extractionDir, readJson, writeJson, exists } from '../src/store.js';
@@ -22,9 +24,11 @@ Usage:
       Check extraction.json citations against the PDF and write review.json.
       Exits 1 if anything is flagged or the file is malformed.
       Also lists claims (values) and record links a human reviewer marked incorrect (with their comment).
-  ai-extractor export <slug> [--format json|csv|schema] [--out <file>]
+  ai-extractor export <slug> [--format json|csv|schema|html] [--out <file>] [--reviewer <name>]
       Typed values per record (fields declare a JSON Schema + unit). Flagged values are exported as null.
       --format schema: JSON Schema of the JSON export (for datamodel-code-generator, json-schema-to-typescript…).
+      --format html: the review as one frozen, read-only HTML file (viewer + review state + PDF) that opens
+      without a server. --reviewer names who exported it (default as for serve).
   ai-extractor list
       List extractions and their verification summary.
   ai-extractor serve [--port <n>] [--host <h>] [--no-open] [--reviewer <name>] [--read-only]
@@ -115,14 +119,16 @@ async function main() {
     case 'export': {
       const slug = args[0];
       if (!slug) throw usage('export needs <slug>');
-      if (!['json', 'csv', 'schema'].includes(opts.format)) throw usage('--format must be json, csv or schema');
+      if (!['json', 'csv', 'schema', 'html'].includes(opts.format)) throw usage('--format must be json, csv, schema or html');
       const { review, errors } = await validateExtraction({ slug, root, write: false });
       if (!review) throw new Error(errors.join('\n'));
       if (errors.length || review.summary.flagged) {
         console.error(`warning: ${slug} has ${errors.length} errors and ${review.summary.flagged} flagged values (exported as null); run "validate"`);
       }
       const text =
-        opts.format === 'csv'
+        opts.format === 'html'
+          ? await exportHtml({ root, slug, review, exportedBy: opts.reviewer ?? defaultReviewer() })
+          : opts.format === 'csv'
           ? exportCsv(review)
           : JSON.stringify(opts.format === 'schema' ? exportSchema(review) : exportData(review), null, 2) + '\n';
       if (opts.out) {

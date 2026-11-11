@@ -79,7 +79,7 @@ With Docker, use the `docker compose` or `docker run` command from [Install](#do
 | `prepare <pdf-or-url> [--slug s] [--title t] [--force]` | Copy the PDF into `extractions/<slug>/` and index every word |
 | `find <slug> <text> [--page n]` | Print citable refs (`p12:56-57`) for text |
 | `validate <slug> [--json]` | Check `extraction.json`, write `review.json`; exit 1 on problems. Also lists attributes a human marked incorrect |
-| `export <slug> [--format json\|csv\|schema] [--out f]` | Typed values per record (flagged values → `null`), or the JSON Schema of that export |
+| `export <slug> [--format json\|csv\|schema\|html] [--out f]` | Typed values per record (flagged values → `null`), the JSON Schema of that export, or a frozen HTML copy of the review |
 | `list` | Extractions and their summaries |
 | `serve [--port 4317] [--no-open] [--reviewer name] [--read-only]` | Review viewer; people mark attributes correct/incorrect there |
 
@@ -165,6 +165,19 @@ and each value is nullable. Use it to generate types, for example
 `uvx datamodel-code-generator --input bs.schema.json --input-file-type jsonschema` for pydantic models.
 `unit` is an annotation keyword, so a strict validator needs it registered (Ajv: `addKeyword("unit")`).
 The viewer has JSON/CSV/Schema buttons too.
+
+### Frozen HTML review
+
+```sh
+npx ai-extractor export itu-r-m2292-imt-bs-non-aas --format html --out bs-review.html
+```
+
+Writes one self-contained, read-only file (viewer, review states at export time, the PDF, and the
+JSON/CSV/Schema exports) that opens from disk in a browser with no server, so you can archive a review or
+send it to someone. The viewer's HTML button downloads the same file. The PDF is always embedded (base64),
+so the file is about 1.33× the PDF plus ~1 MB. The toolbar shows "frozen <date>"; its tooltip gives who
+exported it and the PDF's SHA-256. Marking is disabled. pdf.js' optional assets (CMaps, standard fonts,
+WASM decoders) are not included, so PDFs that need them fall back to system fonts and JS decoders.
 
 ### Files per extraction
 
