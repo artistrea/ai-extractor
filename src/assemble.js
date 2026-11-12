@@ -174,7 +174,13 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
   const unreviewed = sources.reduce((n, s) => n + s.unreviewed, 0);
   const header = [
     ` Built by "ai-extractor assemble" from ${name}. Edit that file (and the extractions), not this one.`,
-    ...sources.map((s) => ` - ${s.extraction}/${s.output}: ${s.document ?? 'document'}, ${s.values} values, ${s.confirmed} confirmed by a person`),
+    // one line per extraction (an extraction can fill many blocks)
+    ...[...Map.groupBy(sources, (s) => s.extraction)].map(([slug, list]) => {
+      const values = list.reduce((n, s) => n + s.values, 0);
+      const confirmed = list.reduce((n, s) => n + s.confirmed, 0);
+      const outs = list.length === 1 ? `output "${list[0].output}"` : `${list.length} outputs`;
+      return ` - ${slug} (${list[0].document ?? 'document'}): ${outs}, ${values} values, ${confirmed} confirmed by a person`;
+    }),
     unreviewed ? ` WARNING: ${unreviewed} values were NOT reviewed by a person (--allow-unreviewed).` : null,
   ].filter((x) => x !== null);
   // The "document" node of the edited file: keeps the person's comments and the provenance comments.

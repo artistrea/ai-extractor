@@ -1,6 +1,25 @@
 # Plan: target documents (extract into an existing JSON Schema, review as YAML)
 
-Status: **phases 1–4 done (2026-11-12)**; next step: phase 5 (skill, README, real run).
+Status: **done (2026-11-12)**, phases 1–5. Open items for the user are at the end of "Real run".
+
+Real run (phase 5):
+- A fresh agent (no access to SHARC or this conversation), given only the skill, the PDF and SHARC's schema, extracted
+  `extractions/fcc-epfd-comments-2025-07-28` in one pass (~93k tokens, 10 tool calls): 90 records, 150 claims, 35
+  outputs (5 `ngso_system`s, one per Table 5 scenario with Scenario 1 split by band, and 10 GSO links × 3 earth
+  stations), 0 flagged, 80 checks pass, no OUTPUT lines.
+- Compared afterwards with SHARC's `scenarios/scenario_base.yaml` (Scenario 3): the NGSO system matches (Nco 8, PFD
+  −115, avoidance 2°, all four shells: planes, sats/plane, inclination, altitudes; only the shell order and the label
+  "Kuiper" vs "USASAT-NGSO-8" differ). Phasing is `not_found` (it is not in the PDF; SHARC's values came from ITU data).
+  GSO links: 100 fields compared, the only difference is `added_loss` 3 (the agent's reading of the document's "3 dB EIRP
+  back-off") vs unset (0) in `scenario_base.yaml`. SHARC's own `exemplo_completo.yaml` uses 3.0. Earth stations match
+  ("Kansas City" vs "Kansas" label).
+- `extractions/fcc-scenario3.assemble.yaml` (run settings copied from `scenario_base.yaml`) → refused without the flag
+  (451 unreviewed values); with `--allow-unreviewed` → `extractions/fcc-scenario3.yaml`, which SHARC (docs branch)
+  loads, validates (1 system, 30 links, 4 orbits) and runs for 2 steps.
+- Open for the user: (1) `added_loss` 3 vs 0. (2) Values that are in *no* document (phasing) currently fall back to the
+  program's default (SHARC: 7.5°); there is no way to set them in the assemble file inside a `$from` block. Options: an
+  extraction of the ITU filing data, or explicit, visible overrides in the assemble file. Not built. (3) The
+  `strictRequired` relaxation for whole targets (phase 2).
 
 Phase 4 as implemented:
 - `src/assemble.js` (`assemble`, `assembleFile`), CLI `ai-extractor assemble <file> [--out] [--allow-unreviewed]`.
