@@ -15,9 +15,10 @@ import crypto from 'node:crypto';
 import { FILES, readJson, writeJson, exists, extractionDir, defaultRoot } from './store.js';
 import { normalizeText, compactText, valueAppearsIn } from './text.js';
 import { literalParts } from './types.js';
-import { compileField, checkFieldValue } from './schema.js';
+import { compileField, checkFieldValue, acceptsNull } from './schema.js';
 import { compileChecks, runChecks, describeCheck, CHECK_STATUSES } from './checks.js';
 import { declareTargets, makeTypeResolver, loadTargets } from './targets.js';
+import { buildOutputs } from './outputs.js';
 import { claimBasis, useBasis, fingerprintOf, attachSnapshot, applyAudit, readAudit, canonicalJson } from './audit.js';
 
 export const REVIEW_VERSION = 4;
@@ -535,6 +536,16 @@ export function buildReview(wordsDoc, extraction, { events = [], targets: loaded
       }, snapshot);
     });
   }
+  // Outputs: the nested target documents (src/outputs.js), built from the final attributes.
+  const builtOutputs = typed
+    ? buildOutputs(
+        live.map((r) => ({ id: r.id, type: r.type?.ref ?? null, attributes: r.attributes, children: r.children })),
+        new Map(usedTypes.map((t) => [t.ref, t])),
+        targets,
+        outputs,
+        errors,
+      )
+    : [];
   for (const c of claims.values()) if (!c.usedBy.length) warnings.push(`claim "${c.id}" is not used by any record`);
   for (const c of contexts.values()) if (!c.used) warnings.push(`context "${c.id}" is not referenced`);
 
@@ -594,7 +605,7 @@ export function buildReview(wordsDoc, extraction, { events = [], targets: loaded
             children: Object.fromEntries([...t.children].map(([k, c]) => [k, c])),
             required: [...t.required],
           })),
-          outputs,
+          outputs: builtOutputs,
         }
       : {}),
   };
@@ -673,8 +684,16 @@ function reviewClaim(claim, field, where, errors, expand) {
     if (issues.length || sourceProblems) status = 'flagged';
   } else {
     if (valueSources.length === 0) issues.push('No source with role "value"');
-    if (value === null) issues.push('Value is null; use status "not_found" or "not_applicable"');
-    else if (field?.valid) issues.push(...checkFieldValue(field, value));
+    // A typed field whose target property accepts null can take null as a real value (e.g. "altitude from
+    // terrain data" → alt_m: null); that is not the same as not_found / not_applicable.
+    const nullable = value === null && field?.valid && field.property !== undefined && acceptsNull(field);
+    if (value === null && !nullable) {
+      issues.push(
+        field?.property !== undefined
+          ? `Value is null, which ${field.type} does not accept for "${field.property}"; use status "not_found" or "not_applicable"`
+          : 'Value is null; use status "not_found" or "not_applicable"',
+      );
+    } else if (field?.valid && value !== null) issues.push(...checkFieldValue(field, value));
     if (issues.length || sourceProblems) {
       status = 'flagged';
     } else {
@@ -690,6 +709,13 @@ function reviewClaim(claim, field, where, errors, expand) {
         issues.push(`"${marked}": true requires a "note" explaining ${computed ? 'the formula or conversion' : 'the interpretation'}`);
       } else if (marked) {
         status = marked;
+      } else if (value === null) {
+        // null never appears literally: the note says what in the document means it
+        if (note) status = 'interpreted';
+        else {
+          status = 'flagged';
+          issues.push(`null is a real value for "${field.property}" (${field.description ?? 'see the target schema'}); add a "note" saying which words in the document mean it`);
+        }
       } else if (field?.valid ? appearsLiterally(field, value, valueText) : valueAppearsIn(value, valueText)) {
         status = 'literal';
       } else if (note) {

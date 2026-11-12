@@ -210,7 +210,9 @@ function buildType(target, ref, pointer, schema, errors) {
     });
   }
   const required = new Set(Array.isArray(schema.required) ? schema.required.filter((p) => typeof p === 'string') : []);
-  return { ref, target: target.id, pointer, name, fields, children, required };
+  // property order of the target (outputs are written in it)
+  const order = Object.keys(schema.properties).filter((p) => fields.has(p) || children.has(p));
+  return { ref, target: target.id, pointer, name, fields, children, required, order };
 }
 
 /** Node only: read and hash the target files of an extraction folder. */

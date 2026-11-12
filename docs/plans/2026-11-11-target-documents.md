@@ -1,6 +1,31 @@
 # Plan: target documents (extract into an existing JSON Schema, review as YAML)
 
-Status: **phase 1 done (2026-11-11)**; next step: phase 2 (outputs).
+Status: **phases 1–2 done (2026-11-12)**; next step: phase 3 (viewer YAML view).
+
+User decisions on 2026-11-12 (answers to the open questions):
+- `assemble` requires every value confirmed by default; a flag explicitly turns that off (instead of `--confirmed-only`).
+- `null` is a real value, different from not found / not applicable / flagged.
+- The real run's extraction, assemble file and assembled YAML go in this repo's gitignored `extractions/`. The source
+  is `~/Downloads/2025-07-28 - FCC - EPFD - Comments.pdf`; the extraction runs in a fresh agent context and is compared
+  with SHARC's own parameters (taken from the same document) only afterwards. SHARC must be able to load the output.
+
+Phase 2 as implemented:
+- `src/outputs.js`: `buildOutputs` (claim values in target property order; not_found / not_applicable left out; explicit
+  null written; flagged values written with a `# flagged: …` comment), Ajv against the output's type
+  (`targetValidator` in `src/schema.js`, one Ajv per target sha), `toYaml` (scalar lists inline) and `exportYaml`.
+- `review.outputs[]` = `{ id, record, type, value, errors: [{ path, message }], yaml, lines }`. `lines` =
+  `{ line, end, path, record, field, claim }` for values and `{ line, end, path, record, child: true }` for child
+  records (0-based; a list item's first value shares its line with the child entry).
+- Output errors are printed by `validate` as `OUTPUT` lines but don't fail it (the extraction is fine; the document just
+  doesn't give a complete object).
+- **Null as a value:** in a typed field whose target property accepts null, `value: null` (without a declared status)
+  is a real value. It needs a note (null never appears literally) and is then `interpreted`. For other fields null
+  still means "use not_found / not_applicable".
+- **Strictness:** whole-target validation turns Ajv's `strictRequired` back off (its default). SHARC's schema uses the
+  standard `if: … then: { required: [selection_strategy] }`, and that lint rejects it. It only checks how the schema is
+  written, and every data check is unchanged. Field schemas keep full strict mode. *Confirm with the user.*
+- Export: `--format yaml [--output <id>]`, `GET …/export.yaml`, toolbar YAML button (typed only), YAML in the frozen
+  HTML export; the JSON export gains `outputs` (`{ id, record, type, value, errors }`).
 
 Phase 1 as implemented:
 - `src/targets.js`: `declareTargets`, `makeTypeResolver` (type ref → fields, child slots, required), `inlineRefs`,

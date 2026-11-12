@@ -21,6 +21,7 @@ import { PDFJS_DIR } from './pdf.js';
 import { FILES, defaultRoot, listSlugs, isValidSlug, extractionDir, exists, readJson } from './store.js';
 import { validateExtraction } from './validate.js';
 import { exportData, exportCsv, exportSchema } from './export.js';
+import { exportYaml } from './outputs.js';
 import { exportHtml } from './export-html.js';
 import { recordEvent, defaultReviewer, AuditError } from './audit.js';
 
@@ -66,7 +67,7 @@ export function createServer({ root = defaultRoot(), readOnly = false, reviewer 
       if (p === '/api/reviews') return sendJson(res, await listReviews(root));
       if (p === '/lib/types.js') return serveFile(res, path.join(SRC_DIR, 'types.js'));
 
-      let m = /^\/api\/reviews\/([^/]+)(?:\/export\.(json|csv|schema\.json|html))?$/.exec(p);
+      let m = /^\/api\/reviews\/([^/]+)(?:\/export\.(json|csv|schema\.json|yaml|html))?$/.exec(p);
       if (m) {
         if (!isValidSlug(m[1])) return send(res, 400, 'Bad slug');
         const { review, errors } = await validateExtraction({ slug: m[1], root, write: false }).catch((e) => ({
@@ -86,6 +87,10 @@ export function createServer({ root = defaultRoot(), readOnly = false, reviewer 
           const html = await exportHtml({ root, slug: m[1], review, exportedBy: reviewer });
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Disposition': `attachment; filename="${m[1]}.html"` });
           return res.end(html);
+        }
+        if (m[2] === 'yaml') {
+          res.writeHead(200, { 'Content-Type': 'application/yaml; charset=utf-8', 'Content-Disposition': `attachment; filename="${m[1]}.yaml"` });
+          return res.end(exportYaml(review));
         }
         if (m[2] === 'csv') {
           res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${m[1]}.csv"` });

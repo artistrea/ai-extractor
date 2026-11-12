@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildReview } from '../src/index.js';
 import { loadTargets, inlineRefs } from '../src/targets.js';
+import { exportYaml } from '../src/outputs.js';
 
 // 0:System 1:Alpha 2:Nco 3:8 4:Shell 5:A 6:planes 7:12 8:incl 9:53 10:perigee 11:550 12:apogee 13:540 14:PFD 15:-115 16:Mode 17:RAND
 const TOKENS = ['System', 'Alpha', 'Nco', '8', 'Shell', 'A', 'planes', '12', 'incl', '53', 'perigee', '550', 'apogee', '540', 'PFD', '-115', 'Mode', 'RAND'];
@@ -33,6 +34,8 @@ const TARGET = {
       type: 'object',
       required: ['label', 'n_co_channel', 'orbits'],
       additionalProperties: false,
+      if: { properties: { label: { const: 'needs-mode' } } },
+      then: { required: ['selection_strategy'] },
       properties: {
         label: { type: 'string', description: 'System name' },
         n_co_channel: { type: 'integer', minimum: 1 },
@@ -50,6 +53,7 @@ const TARGET = {
         inclination_deg: { type: 'number', title: 'Inclination' },
         perigee_alt_km: { type: 'number' },
         apogee_alt_km: { type: 'number' },
+        t_max: { type: ['number', 'null'], description: 'null = no time limit' },
       },
     },
   },
@@ -111,7 +115,7 @@ test('typed records: fields come from the target types, values are keyed by prop
     ['orbit.inclination_deg', 'inclination_deg', 'literal'],
   ]);
   assert.deepEqual(review.records.find((r) => r.id === 'alpha').children, { tx_model: 'alpha-tx', orbits: ['shell-a'] });
-  assert.deepEqual(review.outputs, [{ id: 'alpha', record: 'alpha', type: 'sim#/$defs/system' }]);
+  assert.deepEqual(review.outputs.map(({ id, record, type }) => ({ id, record, type })), [{ id: 'alpha', record: 'alpha', type: 'sim#/$defs/system' }]);
   assert.deepEqual(review.targets, [{ id: 'sim', file: 'targets/sim.schema.json', sha256: 'tsha', $id: TARGET.$id, title: null }]);
   assert.deepEqual(review.types.find((t) => t.name === 'system').children.orbits, { many: true, type: 'sim#/$defs/orbit' });
 });
@@ -260,4 +264,86 @@ test('loadTargets reads and hashes target files inside the extraction folder onl
   assert.match(errors[0], /must be a path inside the extraction folder/);
   assert.match(errors[1], /not found/);
   await fs.rm(dir, { recursive: true });
+});
+
+// ------------------------------------------------------------------ outputs
+
+const output = (review, id = 'alpha') => review.outputs.find((o) => o.id === id);
+
+test('outputs: nested value in target property order, YAML with a line map', () => {
+  const { review, errors } = build(doc((d) => {
+    d.records[0].values = { n_co_channel: 'nco', label: 'label' }; // order in "values" doesn't matter
+  }));
+  assert.deepEqual(errors, []);
+  const o = output(review);
+  assert.deepEqual(o.value, { label: 'Alpha', n_co_channel: 8, tx_model: { pfd_dBW_m2: -115 }, orbits: [{ n_planes: 12, inclination_deg: 53 }] });
+  assert.deepEqual(o.errors, []);
+  assert.equal(o.yaml, 'label: Alpha\nn_co_channel: 8\ntx_model:\n  pfd_dBW_m2: -115\norbits:\n  - n_planes: 12\n    inclination_deg: 53\n');
+  const at = (line) => o.lines.filter((l) => l.line === line).map((l) => (l.child ? `child ${l.record}` : `${l.claim} ${l.field}`));
+  assert.deepEqual(at(1), ['nco system.n_co_channel']);
+  assert.deepEqual(at(2), ['child alpha-tx']);
+  assert.deepEqual(at(5), ['child shell-a', 'a.planes orbit.n_planes']);
+  assert.deepEqual(o.lines.find((l) => l.record === 'shell-a' && l.child), { line: 5, end: 6, path: ['orbits', 0], record: 'shell-a', child: true });
+});
+
+test('outputs: not found values are left out, and a missing required one makes the output invalid', () => {
+  const { review, errors } = build(doc((d) => {
+    d.claims.push({ id: 'nco?', field: 'system.n_co_channel', value: null, status: 'not_found', note: 'Not in the filing.' });
+    d.records[0].values.n_co_channel = 'nco?';
+  }));
+  assert.deepEqual(errors, []);
+  const o = output(review);
+  assert.ok(!('n_co_channel' in o.value));
+  assert.deepEqual(o.errors.map((e) => e.path), [['n_co_channel']]);
+  assert.match(o.errors[0].message, /must have required property 'n_co_channel'/);
+  // the whole-object schema applies (if/then): label "needs-mode" requires selection_strategy
+  const cond = build(doc((d) => {
+    d.claims[0].value = 'needs-mode';
+    d.claims[0].note = 'test';
+    delete d.records[0].values.selection_strategy;
+  }));
+  const ce = output(cond.review).errors;
+  assert.deepEqual(ce.map((e) => e.path), [['selection_strategy'], []]);
+  assert.match(ce[1].message, /must match "then" schema \(if\)/);
+});
+
+test('null is a real value where the target accepts it, and needs a note', () => {
+  const withNull = (claim) => build(doc((d) => {
+    d.claims.push({ id: 'tmax', field: 'orbit.t_max', value: null, sources: at('12'), ...claim });
+    d.records[2].values.t_max = 'tmax';
+  }));
+  const ok = withNull({ note: 'The filing gives no end time.' });
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.review.claims.find((c) => c.id === 'tmax').status, 'interpreted');
+  assert.deepEqual(output(ok.review).value.orbits[0], { n_planes: 12, inclination_deg: 53, t_max: null });
+  assert.match(output(ok.review).yaml, /t_max: null/);
+
+  const noNote = withNull({});
+  const c = noNote.review.claims.find((x) => x.id === 'tmax');
+  assert.equal(c.status, 'flagged');
+  assert.match(c.issues.join(), /null is a real value for "t_max" \(null = no time limit\); add a "note"/);
+
+  const notNullable = build(doc((d) => {
+    d.claims.push({ id: 'incl0', field: 'orbit.inclination_deg', value: null, note: 'x', sources: at('53') });
+    d.records[2].values.inclination_deg = 'incl0';
+  }));
+  assert.match(notNullable.review.claims.find((x) => x.id === 'incl0').issues.join(), /Value is null, which sim#\/\$defs\/orbit does not accept for "inclination_deg"/);
+
+  const notFound = withNull({ value: null, status: 'not_found', note: 'Not given.', sources: undefined });
+  assert.ok(!('t_max' in output(notFound.review).value.orbits[0]));
+});
+
+test('flagged values are written with a comment; the YAML export has a header per output', () => {
+  const { review } = build(doc((d) => {
+    d.claims.find((c) => c.id === 'a.incl').value = 54; // not in the cited text, no note
+    d.records.push({ id: 'beta', label: 'Beta', type: 'sim#/$defs/system', values: { label: 'label', n_co_channel: 'nco' }, children: { orbits: [] } });
+    d.outputs.push({ id: 'beta', record: 'beta' });
+  }));
+  assert.match(output(review).yaml, /inclination_deg: 54 # flagged: Value 54 does not appear/);
+  const all = exportYaml(review);
+  assert.equal(all.split('---\n').length, 2);
+  assert.match(all, /^# Typed — output "alpha" \(sim#\/\$defs\/system\)\n# Extracted from T/);
+  const one = exportYaml(review, { only: 'beta' });
+  assert.match(one, /output "beta"[\s\S]*label: Alpha\nn_co_channel: 8\norbits: \[\]\n$/);
+  assert.throws(() => exportYaml(review, { only: 'nope' }), /no output "nope"/);
 });

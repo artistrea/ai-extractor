@@ -37,6 +37,8 @@ export function exportData(review) {
       }
       return { id: r.id, group: r.group, label: r.label, ...(r.type ? { type: r.type } : {}), values, status, claims };
     }),
+    // extractions with targets: the target documents (src/outputs.js)
+    ...(review.outputs ? { outputs: review.outputs.map(({ id, record, type, value, errors }) => ({ id, record, type, value, errors })) } : {}),
   };
 }
 

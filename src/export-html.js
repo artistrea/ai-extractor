@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { PDFJS_DIR } from './pdf.js';
 import { FILES, extractionDir, readJson } from './store.js';
 import { exportData, exportCsv, exportSchema } from './export.js';
+import { exportYaml } from './outputs.js';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const VIEWER_DIR = path.join(SRC_DIR, '..', 'viewer');
@@ -57,7 +58,7 @@ export async function exportHtml({ root, slug, review, exportedBy = null, now = 
       json: gz(JSON.stringify(exportData(review), null, 2) + '\n'),
       // per-field tables only exist for flat extractions (not with "targets")
       ...(review.targets
-        ? {}
+        ? { yaml: gz(exportYaml(review)) }
         : { csv: gz(exportCsv(review)), 'schema.json': gz(JSON.stringify(exportSchema(review), null, 2) + '\n') }),
     },
   };

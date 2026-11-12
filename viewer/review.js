@@ -96,7 +96,7 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
     }),
     h('span.tool-sep'),
     // CSV and the export schema are per-field tables: not for typed records (extractions with targets)
-    ...EXPORTS.filter(([ext]) => !(review.targets && FLAT_ONLY.includes(ext))).map(([ext, label, title]) => {
+    ...EXPORTS.filter(([ext]) => (review.targets ? !FLAT_ONLY.includes(ext) : !TYPED_ONLY.includes(ext))).map(([ext, label, title]) => {
       const link = exportHref(slug, ext);
       return link ? h('a.tool', { href: link.href, download: link.download, title }, label) : null;
     }).filter(Boolean),
@@ -859,7 +859,9 @@ function rerender(ctx) {
 }
 
 const FLAT_ONLY = ['csv', 'schema.json'];
+const TYPED_ONLY = ['yaml'];
 const EXPORTS = [
+  ['yaml', 'YAML', 'The target documents (outputs), as YAML'],
   ['json', 'JSON', 'Typed values per record (JSON)'],
   ['csv', 'CSV', 'One row per record (CSV)'],
   ['schema.json', 'Schema', 'JSON Schema of the JSON export (generate pydantic/TypeScript types from it)'],
