@@ -143,3 +143,16 @@ test('assemble: invalid outputs, a whole document that fails the target, and bad
   const otherTarget = await run({ alpha: reviewed(extraction('Alpha', 8)) }, { text: 'target: https://other/x.json\ndocument:\n  a: { $from: alpha }\n' });
   assert.match(otherTarget.errors.join('\n'), /fills sim#\/\$defs\/system, from target "https:\/\/example.test\/sim.schema.json", not "https:\/\/other\/x.json"/);
 });
+
+test('assemble: lines map the whole file back to records; preview builds it even when blocked', async () => {
+  const draft = { alpha: reviewed(extraction('Alpha', 8), null), beta: reviewed(extraction('Beta', 4)) };
+  const res = await run(draft, { preview: true });
+  assert.equal(res.problems.length, 3);
+  assert.match(res.yaml, /NOT BUILT/);
+  const text = res.yaml.split('\n');
+  const at = (ext, field) => res.lines.find((l) => l.extraction === ext && l.field === field);
+  assert.match(text[at('alpha', 'system.n_co_channel').line], /^\s+n_co_channel: 8$/);
+  assert.match(text[at('beta', 'system.planes').line], /^\s+planes: \[12\]$/);
+  assert.deepEqual(at('beta', 'system.label').path, ['sim', 'systems', 1, 'label']);
+  assert.ok(res.lines.some((l) => l.child && l.extraction === 'alpha' && l.record === 's'));
+});

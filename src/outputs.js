@@ -87,7 +87,14 @@ export function toYaml(value, meta = []) {
     if (node) node.comment = ` flagged: ${(m.issue ?? 'see the review').replace(/\s+/g, ' ')}`;
   }
   const yaml = doc.toString({ lineWidth: 0, flowCollectionPadding: false });
+  return { yaml, lines: locateLines(yaml, meta) };
+}
 
+/**
+ * Lines of the values `meta` points at ({ path, ...rest }) in `yaml`: [{ line, end, path, ...rest }], 0-based,
+ * sorted. Entries with `child` (a record's own line) keep no field/claim. Paths that are not in the YAML are left out.
+ */
+export function locateLines(yaml, meta) {
   const starts = [0];
   for (let i = 0; i < yaml.length; i++) if (yaml[i] === '\n') starts.push(i + 1);
   const lineOf = (offset) => {
@@ -119,17 +126,18 @@ export function toYaml(value, meta = []) {
       start = pair.key.range[0];
       end = pair.value?.range ? pair.value.range[1] : pair.key.range[1];
     }
-    const { path, record, field, claim, child } = m;
+    const { path, record, field, claim, child, status, issue, ...rest } = m;
     lines.push({
       line: lineOf(start),
       end: Math.max(lineOf(start), lineOf(Math.max(start, end - 1))),
       path,
       record,
       ...(child ? { child: true } : { field, claim }),
+      ...rest,
     });
   }
   lines.sort((a, b) => a.line - b.line || (a.child ? -1 : 1));
-  return { yaml, lines };
+  return lines;
 }
 
 /** The YAML export: one document per output (or only `only`), each with a short provenance header. */

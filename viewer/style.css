@@ -567,6 +567,15 @@ kbd {
   display: flex; color: #3d4148;
 }
 .yaml-line.filtered { color: #b5b8bd; }
+.yaml-line.other { color: #6b7280; font-style: italic; }
+.assembled-note {
+  margin: 0.5rem 1.125rem 0; padding: 0.5rem 0.625rem; border-radius: 0.375rem;
+  background: #f4f5f7; color: #3d4148; font-size: 0.8125rem;
+}
+.assembled-note.bad { background: #fff0f0; color: #a51d1d; }
+.assembled-note.ready { background: #ebfbee; color: #2b8a3e; }
+.assembled-note ul { margin: 0.25rem 0 0; padding-left: 1.125rem; }
+.assembled-note code { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 0.75rem; }
 .output-errors {
   margin: 0.5rem 1.125rem 0; padding: 0.5rem 0.625rem; border-radius: 0.375rem;
   background: #fff0f0; color: #a51d1d; font-size: 0.8125rem;
@@ -577,4 +586,4 @@ kbd {
 .record-pick.static { cursor: default; }
 .record-pick.output-pick { display: flex; flex-direction: row; align-items: center; gap: 0.375rem; }
 .output-select { font: inherit; font-weight: 600; border: 1px solid var(--line); border-radius: 0.3125rem; padding: 0 0.25rem; background: #fff; min-width: 0; max-width: 14rem; }
-.output-pick .output-type { flex-shrink: 0; }
+.output-pick .output-type, .output-pick .record-pick-group { flex-shrink: 0; }

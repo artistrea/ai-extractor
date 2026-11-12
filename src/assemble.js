@@ -21,6 +21,7 @@ import YAML from 'yaml';
 import { validateExtraction } from './validate.js';
 import { defaultRoot, extractionDir } from './store.js';
 import { targetValidator, formatErrors } from './schema.js';
+import { locateLines } from './outputs.js';
 
 export const REF_KEYS = ['$from', 'output'];
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -34,22 +35,24 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
  * @param {Function} [o.load]        slug → { review, errors } (default: validateExtraction without writing)
  * @param {Function} [o.readSchema]  (slug, target) → the target schema object (default: the copy in the extraction folder)
  * @param {string} [o.viewer]        viewer base URL for links in problems
- * @returns {Promise<{ yaml: string|null, value: object|null, errors: string[], problems: object[], sources: object[] }>}
+ * @param {boolean} [o.preview]      build the YAML even when problems block it (the viewer shows it next to them)
+ * @returns {Promise<{ yaml: string|null, value: object|null, errors: string[], problems: object[], sources: object[], lines: object[] }>}
  *   errors = the assemble file or an extraction is unusable; problems = values that block the result.
+ *   lines = where each extracted value is in `yaml`: { line, end, extraction, output, record, field?, claim?, child? }.
  */
-export async function assemble({ text, name = 'assemble file', root = defaultRoot(), allowUnreviewed = false, load = null, readSchema = null, viewer = 'http://127.0.0.1:4317' }) {
+export async function assemble({ text, name = 'assemble file', root = defaultRoot(), allowUnreviewed = false, load = null, readSchema = null, viewer = 'http://127.0.0.1:4317', preview = false }) {
   const errors = [];
   const problems = [];
   const sources = [];
   const doc = YAML.parseDocument(text);
   for (const e of doc.errors) errors.push(`${name}: ${e.message}`);
-  if (errors.length) return { yaml: null, value: null, errors, problems, sources };
+  if (errors.length) return { yaml: null, value: null, errors, problems, sources, lines: [] };
   const top = doc.toJS();
   if (!isObj(top)) return fail(`${name}: must be a mapping with "target" and "document"`);
   for (const k of Object.keys(top)) if (!['target', 'document'].includes(k)) errors.push(`${name}: unknown key "${k}" (allowed: target, document)`);
   if (typeof top.target !== 'string' || !top.target) errors.push(`${name}: "target" must be the $id of the target JSON Schema`);
   if (!isObj(top.document)) errors.push(`${name}: "document" must be a mapping (the file to build)`);
-  if (errors.length) return { yaml: null, value: null, errors, problems, sources };
+  if (errors.length) return { yaml: null, value: null, errors, problems, sources, lines: [] };
 
   const loader = load ?? ((slug) => validateExtraction({ slug, root, write: false }));
   const cache = new Map();
@@ -70,7 +73,7 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
         if (key !== 'output' && !refs.some((r) => r.map === map)) errors.push(`${name}: unknown key "${key}" ("$" keys are reserved; use "$from")`);
         return;
       }
-      if (!refs.some((r) => r.map === map)) refs.push({ map, where: pathOf(ancestors, docNode) });
+      if (!refs.some((r) => r.map === map)) refs.push({ map, where: pathOf(ancestors, docNode), path: pathArray(ancestors, docNode) });
     },
   });
   for (const r of refs) {
@@ -82,7 +85,7 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
     r.outputId = ref.output ?? null;
   }
   if (!refs.length) errors.push(`${name}: "document" has no { $from: <extraction> } references`);
-  if (errors.length) return { yaml: null, value: null, errors, problems, sources };
+  if (errors.length) return { yaml: null, value: null, errors, problems, sources, lines: [] };
 
   let target = null;
   for (const r of refs) {
@@ -112,7 +115,7 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
     r.review = review;
     r.output = o;
   }
-  if (errors.length) return { yaml: null, value: null, errors, problems, sources };
+  if (errors.length) return { yaml: null, value: null, errors, problems, sources, lines: [] };
 
   // Gate: every value the output depends on.
   for (const r of refs) {
@@ -169,7 +172,7 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
   if (validate && !validate(value)) {
     for (const m of formatErrors(validate.errors)) problems.push({ reason: 'invalid', detail: `document: ${m.replace(/^value\.?/, '')}` });
   }
-  if (errors.length || problems.length) return { yaml: null, value, errors, problems, sources };
+  if (errors.length || (problems.length && !preview)) return { yaml: null, value, errors, problems, sources, lines: [] };
 
   const unreviewed = sources.reduce((n, s) => n + s.unreviewed, 0);
   const header = [
@@ -182,16 +185,26 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
       return ` - ${slug} (${list[0].document ?? 'document'}): ${outs}, ${values} values, ${confirmed} confirmed by a person`;
     }),
     unreviewed ? ` WARNING: ${unreviewed} values were NOT reviewed by a person (--allow-unreviewed).` : null,
+    preview && problems.length ? ` NOT BUILT: "assemble" refuses this file until the problems are resolved (preview).` : null,
   ].filter((x) => x !== null);
   // The "document" node of the edited file: keeps the person's comments and the provenance comments.
   const final = new YAML.Document();
   final.contents = doc.contents.get('document', true);
   final.commentBefore = header.join('\n');
-  return { yaml: final.toString({ lineWidth: 0, flowCollectionPadding: false }), value, errors, problems, sources };
+  const yaml = final.toString({ lineWidth: 0, flowCollectionPadding: false });
+  // each output's line map, moved to where its reference was
+  const meta = refs.flatMap((r) => {
+    const at = { extraction: r.slug, output: r.output.id };
+    return [
+      { ...at, path: r.path, record: r.output.record, child: true },
+      ...r.output.lines.map(({ line, end, path, ...m }) => ({ ...at, ...m, path: [...r.path, ...path] })),
+    ];
+  });
+  return { yaml, value, errors, problems, sources, lines: locateLines(yaml, meta) };
 
   function fail(msg) {
     errors.push(msg);
-    return { yaml: null, value: null, errors, problems, sources };
+    return { yaml: null, value: null, errors, problems, sources, lines: [] };
   }
 }
 
@@ -220,6 +233,16 @@ function pathOf(ancestors, root) {
   return parts.join('.').replace(/\.\[/g, '[') || '(top)';
 }
 
+function pathArray(ancestors, root) {
+  const parts = [];
+  for (let k = ancestors.indexOf(root) + 1; k < ancestors.length; k++) {
+    const a = ancestors[k];
+    if (YAML.isPair(a)) parts.push(a.key?.value);
+    else if (YAML.isSeq(a)) parts.push(a.items.indexOf(ancestors[k + 1]));
+  }
+  return parts;
+}
+
 function replaceNode(doc, target, node) {
   YAML.visit(doc, {
     Map(key, map) {
@@ -232,4 +255,50 @@ function replaceNode(doc, target, node) {
 export async function assembleFile(file, opts = {}) {
   const text = await fs.readFile(file, 'utf8');
   return assemble({ ...opts, text, name: path.basename(file) });
+}
+
+/**
+ * The whole files built from this extraction, for the viewer: every "<root>/*.assemble.yaml" that references
+ * `slug`, assembled in preview mode (the YAML is shown even when unreviewed or invalid values block it; the
+ * problems come with it). `review` = this extraction's review (not validated again).
+ */
+export async function assembledFor(root, slug, review) {
+  if (!review?.outputs) return [];
+  let names;
+  try {
+    names = (await fs.readdir(root)).filter((n) => n.endsWith('.assemble.yaml')).sort();
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const n of names) {
+    const text = await fs.readFile(path.join(root, n), 'utf8').catch(() => '');
+    if (!text.includes(slug)) continue;
+    let refsThis = false;
+    YAML.visit(YAML.parseDocument(text), { Pair: (_, p) => void (p.key?.value === '$from' && p.value?.value === slug && (refsThis = true)) });
+    if (!refsThis) continue;
+    const res = await assemble({
+      text,
+      name: n,
+      root,
+      preview: true,
+      load: (s) => (s === slug ? { review, errors: [] } : validateExtraction({ slug: s, root, write: false })),
+    });
+    const counts = {};
+    for (const p of res.problems) counts[p.reason] = (counts[p.reason] ?? 0) + 1;
+    out.push({
+      id: n.replace(/\.assemble\.yaml$/, ''),
+      file: n,
+      target: YAML.parse(text)?.target ?? null,
+      yaml: res.yaml,
+      lines: res.lines,
+      errors: res.errors,
+      // values are listed in the rows; what the person must see here is the rest
+      problems: res.problems.filter((p) => p.extraction !== slug || p.reason === 'invalid').map(({ reason, detail, extraction, output }) => ({ reason, detail, extraction: extraction ?? null, output: output ?? null })),
+      blocked: counts,
+      // values of this extraction the gate counts but the file has no line for (not found / not applicable)
+      omitted: res.problems.filter((p) => p.extraction === slug && p.field && !res.lines.some((l) => l.record === p.record && l.field === p.field)).length,
+    });
+  }
+  return out;
 }

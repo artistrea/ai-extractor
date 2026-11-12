@@ -11,6 +11,7 @@
 //                                   (viewer/data.js) instead of calling the server.
 // Blob URLs can't resolve relative imports, so the viewer's imports are rewritten to bare names here.
 
+import { assembledFor } from './assemble.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -31,6 +32,7 @@ const PREFIX = 'ai-extractor/';
  * @returns {Promise<string>} the HTML document
  */
 export async function exportHtml({ root, slug, review, exportedBy = null, now = new Date() }) {
+  if (review.targets && !review.assembled) review = { ...review, assembled: await assembledFor(root, slug, review) };
   const pdf = await fs.readFile(path.join(extractionDir(root, slug), FILES.pdf));
   const pkg = await readJson(path.join(SRC_DIR, '..', 'package.json'));
 

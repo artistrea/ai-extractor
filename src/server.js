@@ -21,6 +21,7 @@ import { PDFJS_DIR } from './pdf.js';
 import { FILES, defaultRoot, listSlugs, isValidSlug, extractionDir, exists, readJson } from './store.js';
 import { validateExtraction } from './validate.js';
 import { exportData, exportCsv, exportSchema } from './export.js';
+import { assembledFor } from './assemble.js';
 import { exportYaml } from './outputs.js';
 import { exportHtml } from './export-html.js';
 import { recordEvent, defaultReviewer, AuditError } from './audit.js';
@@ -75,6 +76,8 @@ export function createServer({ root = defaultRoot(), readOnly = false, reviewer 
           errors: [e.message],
         }));
         if (!review) return sendJson(res, { error: errors.join('\n') }, 404);
+        // whole files built from it (*.assemble.yaml next to the extractions), for the YAML view
+        if (review.targets && (!m[2] || m[2] === 'html')) review.assembled = await assembledFor(root, m[1], review);
         if (m[2] === 'json') {
           res.setHeader('Content-Disposition', `attachment; filename="${m[1]}.json"`);
           return sendJson(res, exportData(review));

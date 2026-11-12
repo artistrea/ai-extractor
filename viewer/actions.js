@@ -43,7 +43,7 @@ const readOnly = (attr, api) => (api.session.readOnly ? 'read-only viewer' : nul
 const shared = (attr) => attr.sharedWith?.length ?? 0;
 
 function verdictEvent(attr, which, verdict, comment) {
-  // `field`: rows of the YAML view are proxies whose `id` is "<record>/<field>" (see yamlRows in review.js)
+  // `field`: rows of the YAML view are proxies whose `id` is "<record>/<field>" (see yamlDocs in review.js)
   const target = which === 'claim' ? { claim: attr.claim } : { use: { record: attr.recordId, field: attr.field ?? attr.id } };
   return { type: 'verdict', target, fingerprint: attr.fingerprints[which], verdict, comment };
 }
