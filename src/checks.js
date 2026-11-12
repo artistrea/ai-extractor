@@ -6,7 +6,7 @@
 import { parse, analyze, evaluate, render, fmtNum, ExprError } from './expr.js';
 import { numericPathProblem, valueAtPath } from './types.js';
 
-export const CHECK_KEYS = ['id', 'name', 'expr', 'when', 'tolerance', 'note', 'sources'];
+export const CHECK_KEYS = ['id', 'name', 'for', 'expr', 'when', 'tolerance', 'note', 'sources'];
 export const CHECK_STATUSES = ['pass', 'fail', 'skipped'];
 export const DEFAULT_TOLERANCE = 1e-9;
 
@@ -32,30 +32,15 @@ function editDistance(a, b) {
  * @param fieldMap     Map(field id → field declaration with `valid`)
  * @param errors       structural error list to append to
  * @param resolve      (sources, where, issues) → resolved citations (same rules as attribute sources)
+ * @param scope        typed extractions: (check) → { map: Map(property → field) } | { error } for the check's
+ *                     `for` (a record type); refs are then property names. Without it, `for` is an error.
  */
-export function compileChecks(list, fieldMap, errors, resolve) {
+export function compileChecks(list, fieldMap, errors, resolve, { scope = null } = {}) {
   if (list === undefined) return [];
   if (!Array.isArray(list)) {
     errors.push('"checks" must be an array');
     return [];
   }
-  const known = [...fieldMap.keys()];
-  const unknownField = (id) => {
-    const near = known.filter((k) => editDistance(k, id) <= 2 || k.startsWith(id) || id.startsWith(k)).slice(0, 3);
-    return `unknown field "${id}"${near.length ? ` (did you mean ${near.map((k) => `"${k}"`).join(', ')}?)` : ''}`;
-  };
-  const checkRef = (name) => {
-    const { field, path } = split(name);
-    const f = fieldMap.get(field);
-    if (!f) return unknownField(field);
-    return f.valid ? numericPathProblem(f, path) : null; // invalid fields are reported already
-  };
-  const checkPresence = (name, fn) => {
-    const { field, path } = split(name);
-    if (!fieldMap.has(field)) return unknownField(field);
-    if (fn === 'na' && path.length) return `na() takes a field id ("${field}"), not a path`;
-    return null;
-  };
 
   const ids = new Set();
   const out = [];
@@ -65,6 +50,29 @@ export function compileChecks(list, fieldMap, errors, resolve) {
       return;
     }
     const errs = [];
+    let fields = fieldMap;
+    if (scope) {
+      const s = scope(c);
+      if (s.error) errs.push(s.error);
+      fields = s.map ?? new Map();
+    } else if (c.for !== undefined) errs.push('"for" only applies to extractions with "targets" (typed records)');
+    const known = [...fields.keys()];
+    const unknownField = (id) => {
+      const near = known.filter((k) => editDistance(k, id) <= 2 || k.startsWith(id) || id.startsWith(k)).slice(0, 3);
+      return `unknown field "${id}"${near.length ? ` (did you mean ${near.map((k) => `"${k}"`).join(', ')}?)` : ''}`;
+    };
+    const checkRef = (name) => {
+      const { field, path } = split(name);
+      const f = fields.get(field);
+      if (!f) return unknownField(field);
+      return f.valid ? numericPathProblem(f, path) : null; // invalid fields are reported already
+    };
+    const checkPresence = (name, fn) => {
+      const { field, path } = split(name);
+      if (!fields.has(field)) return unknownField(field);
+      if (fn === 'na' && path.length) return `na() takes a field id ("${field}"), not a path`;
+      return null;
+    };
     if (ids.has(c.id)) errs.push(`duplicate check id "${c.id}"`);
     ids.add(c.id);
     for (const k of Object.keys(c)) if (!CHECK_KEYS.includes(k)) errs.push(`unknown key "${k}" (allowed: ${CHECK_KEYS.join(', ')})`);
@@ -104,9 +112,11 @@ export function compileChecks(list, fieldMap, errors, resolve) {
     if (errs.length) return;
 
     const fieldsOf = (x) => (x ? [...x.refs, ...x.presence].map((n) => split(n).field) : []);
+    const involved = [...new Set([...fieldsOf(compiled.expr), ...fieldsOf(compiled.when)])];
     out.push({
       id: c.id,
       name: c.name ?? c.id,
+      for: c.for ?? null,
       expr: compiled.expr,
       when: compiled.when ?? null,
       tolerance: c.tolerance ?? DEFAULT_TOLERANCE,
@@ -114,7 +124,9 @@ export function compileChecks(list, fieldMap, errors, resolve) {
       sources,
       // fields whose values the formula uses (flagged on failure) / every field involved (highlighted)
       valueFields: [...new Set(compiled.expr.refs.map((n) => split(n).field))],
-      fields: [...new Set([...fieldsOf(compiled.expr), ...fieldsOf(compiled.when)])],
+      fields: involved,
+      // the same as declared field ids (differ from `fields` when refs are property names of a record type)
+      fieldIds: involved.map((k) => fields.get(k)?.id ?? k),
     });
   });
   return out;
@@ -125,13 +137,14 @@ export function describeCheck(c) {
   return {
     id: c.id,
     name: c.name,
+    for: c.for,
     expr: c.expr.src,
     formula: render(c.expr.ast),
     when: c.when?.src ?? null,
     tolerance: c.tolerance,
     note: c.note,
     sources: c.sources,
-    fields: c.fields,
+    fields: c.fieldIds,
   };
 }
 
@@ -163,7 +176,8 @@ function explain(ast, env) {
  * @returns per-check results [{ id, status, detail, reason, lhs?, rhs? }]
  */
 export function runChecks(attributes, checks) {
-  const byId = new Map(attributes.map((a) => [a.id, a]));
+  // `key` = the name checks use for an attribute (its property, in a typed record); defaults to the field id
+  const byId = new Map(attributes.map((a) => [a.key ?? a.id, a]));
   const env = {
     value: (name) => {
       const { field, path } = split(name);

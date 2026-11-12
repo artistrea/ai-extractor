@@ -55,8 +55,10 @@ export async function exportHtml({ root, slug, review, exportedBy = null, now = 
     review: gz(JSON.stringify(review)),
     exports: {
       json: gz(JSON.stringify(exportData(review), null, 2) + '\n'),
-      csv: gz(exportCsv(review)),
-      'schema.json': gz(JSON.stringify(exportSchema(review), null, 2) + '\n'),
+      // per-field tables only exist for flat extractions (not with "targets")
+      ...(review.targets
+        ? {}
+        : { csv: gz(exportCsv(review)), 'schema.json': gz(JSON.stringify(exportSchema(review), null, 2) + '\n') }),
     },
   };
 

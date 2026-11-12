@@ -28,13 +28,14 @@ export function exportData(review) {
       const values = {};
       const status = {};
       const claims = {};
-      for (const f of review.fields) {
+      // typed records (extractions with targets) only have their type's fields
+      for (const f of r.type ? review.fields.filter((x) => x.type === r.type) : review.fields) {
         const a = byId.get(f.id);
         values[f.id] = a && a.status !== 'flagged' ? a.value : null;
         status[f.id] = a ? a.status : 'missing';
         claims[f.id] = a?.claim ?? null;
       }
-      return { id: r.id, group: r.group, label: r.label, values, status, claims };
+      return { id: r.id, group: r.group, label: r.label, ...(r.type ? { type: r.type } : {}), values, status, claims };
     }),
   };
 }
@@ -45,7 +46,13 @@ function csvCell(v) {
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+/** CSV and the export schema assume one set of fields for every record; typed records get YAML outputs instead. */
+function flatOnly(review, what) {
+  if (review.targets) throw new Error(`${what} export is not available for extractions with "targets" (typed records); use --format json`);
+}
+
 export function exportCsv(review) {
+  flatOnly(review, 'CSV');
   const data = exportData(review);
   const cols = [
     { header: 'record', get: (r) => r.id },
@@ -89,6 +96,7 @@ function relocate(node, base, used) {
 
 /** JSON Schema describing exportData(review) for this extraction (defs inlined, works offline). */
 export function exportSchema(review) {
+  flatOnly(review, 'Schema');
   const defs = loadDefs().$defs;
   const used = new Set();
   const $defs = {};

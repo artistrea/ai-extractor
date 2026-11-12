@@ -95,7 +95,8 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
       if (tooltip.pinned) placeDetails(ctx);
     }),
     h('span.tool-sep'),
-    ...EXPORTS.map(([ext, label, title]) => {
+    // CSV and the export schema are per-field tables: not for typed records (extractions with targets)
+    ...EXPORTS.filter(([ext]) => !(review.targets && FLAT_ONLY.includes(ext))).map(([ext, label, title]) => {
       const link = exportHref(slug, ext);
       return link ? h('a.tool', { href: link.href, download: link.download, title }, label) : null;
     }).filter(Boolean),
@@ -857,6 +858,7 @@ function rerender(ctx) {
   refreshDetails(ctx);
 }
 
+const FLAT_ONLY = ['csv', 'schema.json'];
 const EXPORTS = [
   ['json', 'JSON', 'Typed values per record (JSON)'],
   ['csv', 'CSV', 'One row per record (CSV)'],

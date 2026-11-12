@@ -118,6 +118,13 @@ Decisions made with the user while planning; keep them unless the user changes t
   an unknown import makes the export throw). The viewer reads server-or-frozen data only through `viewer/data.js`
   (`frozen`, `loadReview`, `loadSession`, `pdfSource`, `exportHref`). From file:// Chrome refuses the blob worker and
   pdf.js uses its fake (main-thread) worker; expected.
+- **Target documents** (phase 1 of `docs/plans/2026-11-11-target-documents.md` done 2026-11-11; for SHARC's
+  `ngso2gso` YAML inputs). User decisions: output = the program's real input file (nested, valid against its own
+  JSON Schema), one PDF per extraction that fills only the parts it has (`$defs`), several outputs per extraction,
+  run settings live in a separate `assemble` file (phase 4). `targets: [{ id, schema }]` (copy in the extraction
+  folder) replaces `fields`; records have `type: "<target>#<pointer>"`, `values` keyed by property, `children` for
+  object properties; fields come from the type (`src/targets.js`, id `<short type>.<property>`); `required` decides
+  coverage; checks need `for`. Outputs/YAML/viewer view/`assemble` are phases 2–4.
 - pdf.js 6 removed `PageViewport.convertToViewportRectangle`; use `convertToViewportPoint` on two corners.
 - **Values are typed** (user request, 2026-11-02: string values would need another stochastic pass
   before use in simulations). `extraction.json` declares `fields` once as `{ id, name, description?, unit?, schema }`;
