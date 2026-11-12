@@ -124,7 +124,11 @@ Decisions made with the user while planning; keep them unless the user changes t
   run settings live in a separate `assemble` file (phase 4). `targets: [{ id, schema }]` (copy in the extraction
   folder) replaces `fields`; records have `type: "<target>#<pointer>"`, `values` keyed by property, `children` for
   object properties; fields come from the type (`src/targets.js`, id `<short type>.<property>`); `required` decides
-  coverage; checks need `for`. Outputs/YAML/viewer view/`assemble` are phases 2–4.
+  coverage; checks need `for`. Phases 2–4 (2026-11-12): `src/outputs.js` builds outputs (not_found/n.a. left out,
+  explicit `null` is a value where the target allows it, needs a note), Ajv against the type (`targetValidator`;
+  `strictRequired` off for whole targets only), YAML + line map, `export --format yaml`; viewer *YAML* view (rows =
+  attribute proxies with id `<record>/<field>`); `src/assemble.js` + `assemble` CLI (user decision: every value must
+  be human-confirmed unless `--allow-unreviewed`; flagged/rejected/outdated/invalid always refused). Skill step 3b.
 - pdf.js 6 removed `PageViewport.convertToViewportRectangle`; use `convertToViewportPoint` on two corners.
 - **Values are typed** (user request, 2026-11-02: string values would need another stochastic pass
   before use in simulations). `extraction.json` declares `fields` once as `{ id, name, description?, unit?, schema }`;
