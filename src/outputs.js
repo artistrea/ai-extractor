@@ -32,8 +32,11 @@ export function buildOutputs(records, types, targets, outputs, structuralErrors)
         const messages = formatErrors(v.errors);
         kept.forEach((e, i) => {
           const path = e.instancePath.split('/').slice(1).map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~')).map((s) => (/^\d+$/.test(s) ? Number(s) : s));
-          if (e.keyword === 'required') path.push(e.params.missingProperty);
-          errors.push({ path, message: messages[i].replace(/^value\.?/, '').replace(/^\s/, '') || messages[i] });
+          if (e.keyword === 'required') {
+            // required values are always in the record (validate checks that), so here they are not_found / n.a.
+            path.push(e.params.missingProperty);
+            errors.push({ path, message: 'required, but the extraction has no value for it (not found / not applicable)' });
+          } else errors.push({ path, message: messages[i].replace(/^value(\S*)\s/, '').trim() || messages[i] });
         });
       }
     }
@@ -139,7 +142,7 @@ export function exportYaml(review, { only = null } = {}) {
       `# ${review.title} — output "${o.id}" (${o.type})`,
       `# Extracted from ${review.document.title ?? review.document.file ?? 'the document'} (sha256 ${review.document.sha256.slice(0, 16)}…), validated ${review.validatedAt}.`,
     ];
-    for (const e of o.errors) lines.push(`# NOT VALID against the target: ${e.message}`);
+    for (const e of o.errors) lines.push(`# NOT VALID against the target: ${e.path.join('.') || '(top level)'}: ${e.message}`);
     return lines.join('\n');
   };
   return outs.map((o) => `${head(o)}\n${o.yaml}`).join('---\n');

@@ -1,6 +1,21 @@
 # Plan: target documents (extract into an existing JSON Schema, review as YAML)
 
-Status: **phases 1–2 done (2026-11-12)**; next step: phase 3 (viewer YAML view).
+Status: **phases 1–3 done (2026-11-12)**; next step: phase 4 (`assemble`).
+
+Phase 3 as implemented:
+- Third view "YAML" (`#/y/<slug>/<output>/<record>%2F<field>`), the default for extractions with outputs. Their last
+  view is remembered separately (`ai-extractor.view.typed`), so flat extractions keep their own default. `V` cycles
+  YAML → by source → by record.
+- Rows are proxies of the record's attributes (`Object.create`, `id` = `<record>/<field>`, `field` = the field id), so
+  review state, sources, menu, `y`/`n`/`r`, `D` and `U` work unchanged. `actions.js` posts uses with
+  `attr.field ?? attr.id`. `MENU_ITEMS.yaml` = the record view's items.
+- The pane is the output's YAML line by line, indentation kept, keys tinted. Value lines are rows (marker number, note
+  and check badges, status pill, review badge, ⋯). Structure lines are plain text, and so are values hidden by
+  filters (kept dim so the YAML still reads whole). Hovering a list item / nested object line shows that record's
+  name and outlines its own sources.
+- Output picker (select + ‹ › / `[` `]`) when there are several outputs. Target errors are listed above the YAML.
+- The record picker groups typed records by type name (when a record has no `group`).
+- Checks are not listed in the YAML view (the ✓/✗ badges on rows are); the record view still lists them.
 
 User decisions on 2026-11-12 (answers to the open questions):
 - `assemble` requires every value confirmed by default; a flag explicitly turns that off (instead of `--confirmed-only`).

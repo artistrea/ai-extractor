@@ -231,7 +231,7 @@ function printValidation(slug, review, errors) {
   }
   for (const w of review.warnings ?? []) console.log(`WARN   ${w}`);
   // Not a validation failure: the extraction is fine, the document just doesn't give a complete target object.
-  for (const o of review.outputs ?? []) for (const e of o.errors) console.log(`OUTPUT ${o.id}: ${e.message} (not valid against ${o.type})`);
+  for (const o of review.outputs ?? []) for (const e of o.errors) console.log(`OUTPUT ${o.id}: ${e.path.join('.') || '(top level)'}: ${e.message} (not valid against ${o.type})`);
   const checkNames = new Map((review.checks ?? []).map((c) => [c.id, c.name]));
   for (const r of review.records) {
     for (const c of r.checks ?? []) if (c.status === 'fail') console.log(`CHECK  ${r.id} / ${checkNames.get(c.id) ?? c.id}: ${c.detail}`);

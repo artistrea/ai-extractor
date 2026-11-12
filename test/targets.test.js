@@ -295,7 +295,7 @@ test('outputs: not found values are left out, and a missing required one makes t
   const o = output(review);
   assert.ok(!('n_co_channel' in o.value));
   assert.deepEqual(o.errors.map((e) => e.path), [['n_co_channel']]);
-  assert.match(o.errors[0].message, /must have required property 'n_co_channel'/);
+  assert.match(o.errors[0].message, /required, but the extraction has no value for it/);
   // the whole-object schema applies (if/then): label "needs-mode" requires selection_strategy
   const cond = build(doc((d) => {
     d.claims[0].value = 'needs-mode';
