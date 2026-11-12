@@ -8,6 +8,7 @@ import { findText } from '../src/find.js';
 import { formatValue } from '../src/types.js';
 import { exportData, exportCsv, exportSchema } from '../src/export.js';
 import { exportYaml } from '../src/outputs.js';
+import { assembleFile } from '../src/assemble.js';
 import { exportHtml } from '../src/export-html.js';
 import { defaultReviewer } from '../src/audit.js';
 import fs from 'node:fs/promises';
@@ -32,6 +33,11 @@ Usage:
       --format schema: JSON Schema of the JSON export (for datamodel-code-generator, json-schema-to-typescript…).
       --format html: the review as one frozen, read-only HTML file (viewer + review state + PDF) that opens
       without a server. --reviewer names who exported it (default as for serve).
+  ai-extractor assemble <file.assemble.yaml> [--out <file>] [--allow-unreviewed]
+      Build a program's whole input file: the assemble file's "document" with each { $from: <slug>,
+      output: <id> } replaced by that extraction's output, checked against the "target" JSON Schema.
+      Refuses values that are flagged, marked incorrect, changed since review or not reviewed by a person
+      (--allow-unreviewed lifts only the last one), and outputs not valid against their type.
   ai-extractor list
       List extractions and their verification summary.
   ai-extractor serve [--port <n>] [--host <h>] [--no-open] [--reviewer <name>] [--read-only]
@@ -63,6 +69,7 @@ const { values: opts, positionals } = parseArgs({
     'no-open': { type: 'boolean', default: false },
     reviewer: { type: 'string' },
     'read-only': { type: 'boolean', default: false },
+    'allow-unreviewed': { type: 'boolean', default: false },
     help: { type: 'boolean', short: 'h', default: false },
   },
 });
@@ -142,6 +149,35 @@ async function main() {
         await fs.writeFile(opts.out, text);
         console.error(`Wrote ${opts.out}`);
       } else process.stdout.write(text);
+      return 0;
+    }
+    case 'assemble': {
+      const file = args[0];
+      if (!file) throw usage('assemble needs <file.assemble.yaml>');
+      const res = await assembleFile(path.resolve(file), { root, allowUnreviewed: opts['allow-unreviewed'] });
+      for (const e of res.errors) console.error(`ERROR  ${e}`);
+      const byReason = new Map();
+      for (const p of res.problems) {
+        if (!byReason.has(p.reason)) byReason.set(p.reason, []);
+        byReason.get(p.reason).push(p);
+      }
+      for (const [reason, list] of byReason) {
+        console.error(`${reason.toUpperCase()} (${list.length})`);
+        for (const p of list.slice(0, 20)) {
+          const where = p.record ? `${p.extraction} / ${p.record} / ${p.field}` : p.extraction ? `${p.extraction} / ${p.output}` : 'document';
+          console.error(`  ${where}: ${p.detail}${p.link ? `  ${p.link}` : ''}`);
+        }
+        if (list.length > 20) console.error(`  … and ${list.length - 20} more`);
+      }
+      if (byReason.has('unreviewed')) console.error('Values must be confirmed by a person in the viewer first (or pass --allow-unreviewed to build a draft).');
+      if (!res.yaml) {
+        console.error('Not assembled.');
+        return 1;
+      }
+      if (opts.out) {
+        await fs.writeFile(opts.out, res.yaml);
+        console.error(`Wrote ${opts.out}`);
+      } else process.stdout.write(res.yaml);
       return 0;
     }
     case 'list': {

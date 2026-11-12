@@ -1,6 +1,23 @@
 # Plan: target documents (extract into an existing JSON Schema, review as YAML)
 
-Status: **phases 1–3 done (2026-11-12)**; next step: phase 4 (`assemble`).
+Status: **phases 1–4 done (2026-11-12)**; next step: phase 5 (skill, README, real run).
+
+Phase 4 as implemented:
+- `src/assemble.js` (`assemble`, `assembleFile`), CLI `ai-extractor assemble <file> [--out] [--allow-unreviewed]`.
+  The assemble file is `{ target: <$id>, document: … }`. `{ $from: <slug>, output?: <id> }` mappings anywhere under
+  `document` are replaced by the output's value (`output` may be omitted when the extraction has one output). Any
+  other `$` key is an error.
+- Gate (user decision): every attribute of every record in the output's tree must be confirmed by a person,
+  including values left out as not found (leaving one out is also a claim). `--allow-unreviewed` lifts only
+  that requirement. Flagged, rejected (incorrect, with or without a correction) and changed-since-review values,
+  and outputs with target errors, are always refused. Problems come with viewer links.
+- The whole document is validated against the target root (`#`) with the same target Ajv. Extractions must use
+  byte-identical copies of the target (same sha256) and a target with the assemble file's `$id`.
+- Output: the edited `document` node, so the person's comments and formatting of hand-written parts are kept,
+  with a provenance comment above each replaced block and a header listing the extractions (plus a warning
+  line when unreviewed values were allowed). Nothing is written to the extractions.
+- Checked with SHARC (docs branch, its own `.venv`): an assembled file loads, passes `validate("ngso2gso")` and runs
+  2 steps.
 
 Phase 3 as implemented:
 - Third view "YAML" (`#/y/<slug>/<output>/<record>%2F<field>`), the default for extractions with outputs. Their last
