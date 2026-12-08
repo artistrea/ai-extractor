@@ -8,6 +8,14 @@
 //       seed: 125                                     # run settings no document gives
 //       ngso_systems:
 //         - { $from: usasat-ngso-8, output: ngso }    # an extraction's output, as built by validate
+//         - $from: usasat-ngso-8
+//           output: ngso
+//           set:                                      # values no extraction has, given by a person
+//             - { path: /orbits/0/phasing_deg, value: 71.09, note: "Provided by the user (ITU filing)." }
+//
+// "set" only fills places the output leaves out (not found, or optional and absent); it never overrides an
+// extracted value (fix the extraction instead). Each entry needs a note saying where the value comes from, which
+// is written as a comment above the value in the built file.
 //
 // Every value an output depends on (every attribute of the records in its tree, including values left out as
 // not found) must be confirmed by a person; `allowUnreviewed` lifts that requirement for unreviewed values only.
@@ -23,7 +31,8 @@ import { defaultRoot, extractionDir } from './store.js';
 import { targetValidator, formatErrors } from './schema.js';
 import { locateLines } from './outputs.js';
 
-export const REF_KEYS = ['$from', 'output'];
+export const REF_KEYS = ['$from', 'output', 'set'];
+const SET_KEYS = ['path', 'value', 'note'];
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 /**
@@ -83,6 +92,22 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
     if (ref.output !== undefined && typeof ref.output !== 'string') errors.push(`${name}: document.${r.where}: "output" must be an output id`);
     r.slug = ref.$from;
     r.outputId = ref.output ?? null;
+    r.set = [];
+    if (ref.set === undefined) continue;
+    if (!Array.isArray(ref.set) || !ref.set.length) {
+      errors.push(`${name}: document.${r.where}: "set" must be a non-empty list of { path, value, note }`);
+      continue;
+    }
+    ref.set.forEach((e, i) => {
+      const where = `${name}: document.${r.where}.set[${i}]`;
+      if (!isObj(e)) return errors.push(`${where}: must be { path, value, note }`);
+      for (const k of Object.keys(e)) if (!SET_KEYS.includes(k)) errors.push(`${where}: unknown key "${k}" (allowed: ${SET_KEYS.join(', ')})`);
+      if (typeof e.path !== 'string' || !/^(\/[^/]+)+$/.test(e.path)) errors.push(`${where}: "path" must be a JSON Pointer into the output, e.g. /orbits/0/phasing_deg`);
+      if (!('value' in e)) errors.push(`${where}: "value" is required`);
+      if (typeof e.note !== 'string' || !e.note.trim()) errors.push(`${where}: "note" is required: say where the value comes from (no extraction has it)`);
+      const segs = String(e.path ?? '').split('/').slice(1).map((x) => x.replace(/~1/g, '/').replace(/~0/g, '~'));
+      r.set.push({ ...e, where, segs });
+    });
   }
   if (!refs.length) errors.push(`${name}: "document" has no { $from: <extraction> } references`);
   if (errors.length) return { yaml: null, value: null, errors, problems, sources, lines: [] };
@@ -114,6 +139,7 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
     }
     r.review = review;
     r.output = o;
+    r.value = applySet(o.value, r.set, errors);
   }
   if (errors.length) return { yaml: null, value: null, errors, problems, sources, lines: [] };
 
@@ -136,7 +162,9 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
         else if (state === 'unreviewed' && !allowUnreviewed) problems.push({ ...at, reason: 'unreviewed', detail: 'not reviewed by a person yet' });
       }
     }
+    const filled = new Set(r.set.map((e) => e.segs.join('/')));
     for (const e of output.errors) {
+      if (filled.has(e.path.map(String).join('/'))) continue; // filled by "set" (the whole document is still validated)
       problems.push({ extraction: r.slug, output: output.id, path: e.path, reason: 'invalid', detail: `${e.path.join('.') || '(top level)'}: ${e.message}`, link: `${viewer}/#/y/${encodeURIComponent(r.slug)}/${encodeURIComponent(output.id)}` });
     }
     sources.push({
@@ -153,7 +181,7 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
 
   // Replace each reference by the output's value, with a provenance comment above it.
   for (const r of refs) {
-    const node = doc.createNode(r.output.value);
+    const node = doc.createNode(r.value);
     YAML.visit(node, {
       Seq(_, seq) {
         if (seq.items.every((x) => YAML.isScalar(x))) seq.flow = true;
@@ -161,6 +189,11 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
     });
     const c = r.count;
     const parts = [`${c.confirmed} confirmed`, c.unreviewed ? `${c.unreviewed} NOT reviewed` : null].filter(Boolean).join(', ');
+    for (const e of r.set) {
+      const parent = node.getIn(e.segs.slice(0, -1).map((k) => (/^\d+$/.test(k) ? Number(k) : k)), true) ?? node;
+      const pair = parent.items.find((p) => (p.key?.value ?? p.key) === e.segs.at(-1));
+      if (YAML.isNode(pair?.key)) pair.key.commentBefore = ` set in ${name}, not from the extraction: ${e.note.replace(/\s+/g, ' ').trim()}`;
+    }
     node.commentBefore = ` from extraction "${r.slug}", output "${r.output.id}" (${r.output.type}): ${c.total} values, ${parts}; PDF sha256 ${r.review.document.sha256.slice(0, 16)}…`;
     replaceNode(doc, r.map, node);
   }
@@ -184,6 +217,10 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
       const outs = list.length === 1 ? `output "${list[0].output}"` : `${list.length} outputs`;
       return ` - ${slug} (${list[0].document ?? 'document'}): ${outs}, ${values} values, ${confirmed} confirmed by a person`;
     }),
+    ...(() => {
+      const n = refs.reduce((k, r) => k + r.set.length, 0);
+      return n ? [` - ${n} values set in ${name} itself, not from any extraction (each has a comment saying where it comes from)`] : [];
+    })(),
     unreviewed ? ` WARNING: ${unreviewed} values were NOT reviewed by a person (--allow-unreviewed).` : null,
     preview && problems.length ? ` NOT BUILT: "assemble" refuses this file until the problems are resolved (preview).` : null,
   ].filter((x) => x !== null);
@@ -206,6 +243,21 @@ export async function assemble({ text, name = 'assemble file', root = defaultRoo
     errors.push(msg);
     return { yaml: null, value: null, errors, problems, sources, lines: [] };
   }
+}
+
+/** The output's value with the assemble file's "set" entries filled in (only where the output has nothing). */
+function applySet(value, set, errors) {
+  if (!set.length) return value;
+  const out = structuredClone(value);
+  for (const e of set) {
+    let parent = out;
+    for (const k of e.segs.slice(0, -1)) parent = Array.isArray(parent) ? (/^\d+$/.test(k) ? parent[Number(k)] : undefined) : isObj(parent) ? parent[k] : undefined;
+    const key = e.segs.at(-1);
+    if (!isObj(parent)) errors.push(`${e.where}: "${e.path}" is not a property of an object in the output`);
+    else if (key in parent) errors.push(`${e.where}: "${e.path}" already has a value from the extraction (${JSON.stringify(parent[key])}); "set" only fills values the extraction leaves out, so fix the extraction instead`);
+    else parent[key] = e.value;
+  }
+  return out;
 }
 
 /** A record and all its descendants (children), depth first. */

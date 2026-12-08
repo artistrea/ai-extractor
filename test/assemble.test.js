@@ -156,3 +156,31 @@ test('assemble: lines map the whole file back to records; preview builds it even
   assert.deepEqual(at('beta', 'system.label').path, ['sim', 'systems', 1, 'label']);
   assert.ok(res.lines.some((l) => l.child && l.extraction === 'alpha' && l.record === 's'));
 });
+
+test('assemble: "set" fills values no extraction has, with a required note; never overrides extracted values', async () => {
+  const ext = extraction('Alpha', 8);
+  ext.claims[1] = { id: 'nco', field: 'system.n_co_channel', value: null, status: 'not_found', note: 'Not given.' };
+  const reviews = { alpha: reviewed(ext), beta: reviewed(extraction('Beta', 4)) };
+  const withSet = (set) => FILE.replace('- { $from: alpha }', `- $from: alpha\n        set: ${set}`);
+
+  const res = await run(reviews, { text: withSet('[{ path: /n_co_channel, value: 6, note: "Provided by the user." }]') });
+  assert.deepEqual(res.errors, []);
+  assert.deepEqual(res.problems, []);
+  assert.deepEqual(res.value.sim.systems[0], { label: 'Alpha', planes: [12], n_co_channel: 6 });
+  assert.match(res.yaml, /# set in test.assemble.yaml, not from the extraction: Provided by the user.\n\s+n_co_channel: 6/);
+  assert.match(res.yaml, /1 values set in test.assemble.yaml itself/);
+  // extracted lines still map back to their records; the set line maps to none
+  const lines = res.yaml.split('\n');
+  assert.match(lines[res.lines.find((l) => l.extraction === 'alpha' && l.field === 'system.label').line], /label: Alpha/);
+  assert.ok(!res.lines.some((l) => l.field === 'system.n_co_channel' && l.extraction === 'alpha'));
+
+  // the value is still checked against the target
+  const badType = await run(reviews, { text: withSet('[{ path: /n_co_channel, value: many, note: "x" }]') });
+  assert.ok(badType.problems.some((p) => /n_co_channel must be integer/.test(p.detail)), JSON.stringify(badType.problems));
+
+  const errs = async (set) => (await run(reviews, { text: withSet(set) })).errors.join('\n');
+  assert.match(await errs('[{ path: /label, value: X, note: "x" }]'), /already has a value from the extraction \("Alpha"\)/);
+  assert.match(await errs('[{ path: /n_co_channel, value: 6 }]'), /"note" is required/);
+  assert.match(await errs('[{ path: n_co_channel, value: 6, note: x }]'), /JSON Pointer/);
+  assert.match(await errs('[{ path: /nope/x, value: 6, note: x }]'), /not a property of an object/);
+});

@@ -129,6 +129,9 @@ Decisions made with the user while planning; keep them unless the user changes t
   `strictRequired` off for whole targets only), YAML + line map, `export --format yaml`; viewer *YAML* view (rows =
   attribute proxies with id `<record>/<field>`); `src/assemble.js` + `assemble` CLI (user decision: every value must
   be human-confirmed unless `--allow-unreviewed`; flagged/rejected/outdated/invalid always refused). Skill step 3b.
+  `set: [{ path, value, note }]` next to `$from` (2026-11-12, user request: values in no document, e.g. SHARC orbit
+  phasing): JSON Pointer into the output, fills only what the output leaves out (never overrides an extracted value),
+  note required and written as a YAML comment; the whole document is still validated against the target.
 - pdf.js 6 removed `PageViewport.convertToViewportRectangle`; use `convertToViewportPoint` on two corners.
 - **Values are typed** (user request, 2026-11-02: string values would need another stochastic pass
   before use in simulations). `extraction.json` declares `fields` once as `{ id, name, description?, unit?, schema }`;

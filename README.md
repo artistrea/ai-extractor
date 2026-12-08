@@ -205,9 +205,15 @@ document:
     scenario_name: usasat
     seed: 125
     ngso_systems:
-      - { $from: usasat-ngso-8, output: ngso }   # an extraction's output
+      - $from: usasat-ngso-8                     # an extraction's output
+        output: ngso
+        set:                                     # values no document gives, from a person
+          - { path: /orbits/0/phasing_deg, value: 71.09, note: "Provided by the user (ITU filing)." }
     gso_links: [ … ]
 ```
+
+`set` fills only places the output leaves out (JSON Pointer into the output); it never overrides an extracted
+value. Its `note` is required and is written as a comment above the value in the built file.
 
 ```sh
 npx ai-extractor assemble usasat.assemble.yaml --out usasat.yaml   # --allow-unreviewed for a draft
