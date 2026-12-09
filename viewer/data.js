@@ -15,7 +15,7 @@ export const loadSession = () => (frozen ? Promise.resolve(FROZEN_SESSION) : get
 /** A URL for pdf.js, or the PDF's bytes. */
 export const pdfSource = (slug) => (frozen ? frozen.pdf() : `/files/${encodeURIComponent(slug)}/source.pdf`);
 
-const MIME = { json: 'application/json', csv: 'text/csv', 'schema.json': 'application/schema+json' };
+const MIME = { json: 'application/json', csv: 'text/csv', 'schema.json': 'application/schema+json', yaml: 'application/yaml' };
 const blobUrls = new Map();
 
 /** href + download name for an export (`json` · `csv` · `schema.json`); `html` only exists on the server. */

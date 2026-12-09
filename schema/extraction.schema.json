@@ -2,13 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/artistreak/ai-extractor/schema/extraction.schema.json",
   "title": "ai-extractor extraction.json",
-  "description": "Written by the AI. Fields are declared once with a JSON Schema and unit. Contexts (table titles, row/column headers, notes) are cited once; claims give one typed value for one field with word-ID citations; records map every field to a claim, so records that take a value from the same cell share one claim. Positions are never written by the AI; `ai-extractor validate` resolves them, checks the quotes, checks every value against its field's JSON Schema (src/schema.js) and runs the cross-field \"checks\".",
+  "description": "Written by the AI. Fields are declared once with a JSON Schema and unit. Contexts (table titles, row/column headers, notes) are cited once; claims give one typed value for one field with word-ID citations; records map every field to a claim, so records that take a value from the same cell share one claim. Positions are never written by the AI; `ai-extractor validate` resolves them, checks the quotes, checks every value against its field's JSON Schema (src/schema.js) and runs the cross-field \"checks\". With \"targets\" instead of \"fields\", records are typed by a target JSON Schema (e.g. a simulator input file): a record's fields are its type's non-object properties (field id \"<short type>.<property>\", values keyed by property), object properties are child records (\"children\"), and \"outputs\" name the root records (src/targets.js).",
   "type": "object",
-  "required": [
-    "fields",
-    "claims",
-    "records"
-  ],
   "properties": {
     "title": {
       "type": "string",
@@ -33,7 +28,7 @@
     "fields": {
       "type": "array",
       "minItems": 1,
-      "description": "One declaration per attribute: the same type and unit apply in every record. Order = display/export order.",
+      "description": "One declaration per attribute: the same type and unit apply in every record. Order = display/export order. Not used with \"targets\" (fields then come from the record types).",
       "items": {
         "type": "object",
         "required": [
@@ -69,6 +64,30 @@
         }
       }
     },
+    "targets": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Target JSON Schemas (copied into the extraction folder) whose types the records fill. Use instead of \"fields\".",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "schema"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[^#.\\s]+$",
+            "description": "Short id used in record types: \"<id>#<JSON pointer>\"."
+          },
+          "schema": {
+            "type": "string",
+            "description": "Path of the target JSON Schema inside the extraction folder, e.g. \"targets/ngso2gso_params.schema.json\"."
+          }
+        }
+      }
+    },
     "checks": {
       "type": "array",
       "description": "Declarative cross-field checks, run per record (src/checks.js, grammar in src/expr.js). A failing check flags every value it uses; a check is skipped when a value it needs is null, not applicable or flagged. Never remove or loosen a check to make validation pass unless a human says so.",
@@ -87,6 +106,10 @@
           "name": {
             "type": "string",
             "description": "Human name shown in the viewer."
+          },
+          "for": {
+            "type": "string",
+            "description": "With \"targets\" (required then): the record type the check runs on (\"<target id>#<pointer>\"); refs in expr/when are that type's property names."
           },
           "expr": {
             "type": "string",
@@ -229,7 +252,7 @@
     },
     "records": {
       "type": "array",
-      "description": "One record per thing being described (e.g. per frequency band × deployment). Every record maps every field to a claim.",
+      "description": "One record per thing being described (e.g. per frequency band × deployment). Every record maps every field to a claim (with \"targets\": every required property of its type).",
       "items": {
         "type": "object",
         "required": [
@@ -272,7 +295,50 @@
             "additionalProperties": {
               "type": "string"
             },
-            "description": "field id → claim id, for every declared field."
+            "description": "field id → claim id, for every declared field. With \"targets\": property → claim id (required properties of the type at least; optional ones may be left out)."
+          },
+          "type": {
+            "type": "string",
+            "description": "With \"targets\" (required then): \"<target id>#<JSON pointer>\" of an object schema, e.g. \"sharc#/$defs/orbit\". The record's fields are its non-object properties; required ones must be in \"values\"."
+          },
+          "children": {
+            "type": "object",
+            "additionalProperties": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            "description": "With \"targets\": object property → child record id; array-of-objects property → list of record ids. Records form a tree (one parent each)."
+          }
+        }
+      }
+    },
+    "outputs": {
+      "type": "array",
+      "description": "With \"targets\": the root records of the target documents this extraction builds (one per thing the PDF gives, e.g. an NGSO system and, if present, a GSO link).",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "record"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable output id (used by assemble)."
+          },
+          "record": {
+            "type": "string",
+            "description": "Id of a record that is not anyone's child."
           }
         }
       }
@@ -343,5 +409,31 @@
         }
       }
     }
-  }
+  },
+  "required": [
+    "claims",
+    "records"
+  ],
+  "oneOf": [
+    {
+      "required": [
+        "fields"
+      ],
+      "not": {
+        "required": [
+          "targets"
+        ]
+      }
+    },
+    {
+      "required": [
+        "targets"
+      ],
+      "not": {
+        "required": [
+          "fields"
+        ]
+      }
+    }
+  ]
 }

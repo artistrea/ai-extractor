@@ -1,5 +1,6 @@
 // Router: #/ → list of reviews; review screen: #/r/<slug> (last used view, by source unless you switched),
-// #/r/<slug>/<record>[/<field>] (by record), #/s/<slug>[/<claim>] (by source).
+// #/r/<slug>/<record>[/<field>] (by record), #/s/<slug>[/<claim>] (by source),
+// #/y/<slug>/<output>[/<record>%2F<field>] (YAML, extractions with targets).
 
 import { h, clear, getJson, STATUSES, STATUS_LABEL } from './dom.js';
 import { renderReview } from './review.js';
@@ -23,7 +24,7 @@ async function route() {
 
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
   // A frozen export holds one review: there is no list to go back to.
-  if (frozen && !(['r', 's'].includes(parts[0]) && parts[1] === frozen.meta.slug)) {
+  if (frozen && !(['r', 's', 'y'].includes(parts[0]) && parts[1] === frozen.meta.slug)) {
     location.replace(`#/r/${encodeURIComponent(frozen.meta.slug)}`);
     return;
   }
@@ -31,6 +32,9 @@ async function route() {
     if (parts[0] === 'r' && parts[1]) {
       document.body.classList.add('mode-review');
       cleanup = await renderReview(app, { slug: parts[1], recordId: parts[2], attrId: parts[3] }, ui);
+    } else if (parts[0] === 'y' && parts[1]) {
+      document.body.classList.add('mode-review');
+      cleanup = await renderReview(app, { slug: parts[1], view: 'yaml', outputId: parts[2], rowId: parts[3] }, ui);
     } else if (parts[0] === 's' && parts[1]) {
       document.body.classList.add('mode-review');
       cleanup = await renderReview(app, { slug: parts[1], view: 'source', claimId: parts[2] }, ui);

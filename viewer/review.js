@@ -17,14 +17,16 @@ import { frozen, loadReview, loadSession, pdfSource, exportHref } from './data.j
 const PALETTE = ['#d9480f', '#1971c2', '#2f9e44', '#9c36b5', '#e8590c', '#0c8599', '#c2255c', '#5c940d', '#6741d9', '#a61e4d'];
 
 const VIEW_KEY = 'ai-extractor.view';
+const TYPED_VIEW_KEY = 'ai-extractor.view.typed'; // extractions with outputs remember their own last view
 const KEYS_KEY = 'ai-extractor.showShortcuts';
 const SPLIT_KEY = 'ai-extractor.split';
 const VIEWS = [
   { id: 'source', label: 'By source', help: 'One row per value as read from the PDF, in page order. Review each value once, and which records use it.' },
   { id: 'record', label: 'By record', help: 'One record at a time, a row per field.' },
+  { id: 'yaml', label: 'YAML', help: 'The file the program reads: the whole file built by assemble, or one output. One row per value.' },
 ];
 
-export async function renderReview(app, { slug, view: requestedView, recordId, attrId, claimId }, ui) {
+export async function renderReview(app, { slug, view: requestedView, recordId, attrId, claimId, outputId, rowId }, ui) {
   const [review, session] = await Promise.all([
     loadReview(slug),
     loadSession(),
@@ -44,6 +46,11 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
       claimById.get(a.claim)?.uses.push(a);
     }
   }
+  // Typed records (extractions with targets): list them by type in the record picker.
+  const typeName = new Map((review.types ?? []).map((t) => [t.ref, t.name]));
+  for (const r of review.records) if (r.type && !r.group) r.group = typeName.get(r.type) ?? null;
+  const recordById = new Map(review.records.map((r) => [r.id, r]));
+  const yaml = yamlDocs(review, recordById, slug);
   ui.crumb.replaceChildren(h('span.crumb-sep', {}, '/'), h('span.crumb-title', { title: review.title }, review.title));
 
   const pdfPane = h('section.pdf-pane', { 'aria-label': 'Source document' });
@@ -53,15 +60,23 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
   clear(app).append(layout);
 
   const view = new PdfView(pdfPane);
-  const mode = requestedView ?? (recordId ? 'record' : localStorage.getItem(VIEW_KEY) === 'record' ? 'record' : 'source');
+  const hasYaml = yaml.docs.length > 0;
+  const stored = localStorage.getItem(hasYaml ? TYPED_VIEW_KEY : VIEW_KEY);
+  const fallback = hasYaml ? 'yaml' : 'source';
+  const mode = requestedView ?? (recordId ? 'record' : viewIds(hasYaml).includes(stored) ? stored : fallback);
   const state = {
     review,
     view,
-    mode: claimById.size ? mode : 'record',
+    mode: mode === 'yaml' ? (hasYaml ? 'yaml' : 'record') : claimById.size ? mode : 'record',
+    hasYaml,
+    // the YAML view's document: a whole file built by `assemble` (first, if any) or one output
+    doc: yaml.docs.find((d) => d.key === outputId) ?? yaml.docs[0] ?? null,
+    yamlDocs: yaml.docs,
+    yamlById: yaml.byId, // row id "<record>/<field>" -> row (proxy of the attribute)
     record: review.records.find((r) => r.id === recordId) ?? review.records[0] ?? null,
     claimList: sortByPosition([...claimById.values()]),
     claimById,
-    recordById: new Map(review.records.map((r) => [r.id, r])),
+    recordById,
     selected: null, // row id: attribute (field) id in the record view, claim id in the source view
     hovered: [], // attribute ids under the pointer (several when attributes share a source)
     hoveredCheck: null, // check id under the pointer (its sources are drawn as context markers)
@@ -77,7 +92,7 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
   const viewTabs = h(
     'div.view-switch',
     { role: 'tablist', 'aria-label': 'View' },
-    VIEWS.map((v) =>
+    VIEWS.filter((v) => viewIds(hasYaml).includes(v.id)).map((v) =>
       h('button.view-tab', { type: 'button', role: 'tab', dataset: { view: v.id }, title: `${v.help} (V switches views)`, on: { click: () => switchView(ctx, v.id) } }, v.label),
     ),
   );
@@ -95,7 +110,8 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
       if (tooltip.pinned) placeDetails(ctx);
     }),
     h('span.tool-sep'),
-    ...EXPORTS.map(([ext, label, title]) => {
+    // CSV and the export schema are per-field tables: not for typed records (extractions with targets)
+    ...EXPORTS.filter(([ext]) => (review.targets ? !FLAT_ONLY.includes(ext) : !TYPED_ONLY.includes(ext))).map(([ext, label, title]) => {
       const link = exportHref(slug, ext);
       return link ? h('a.tool', { href: link.href, download: link.download, title }, label) : null;
     }).filter(Boolean),
@@ -146,7 +162,7 @@ export async function renderReview(app, { slug, view: requestedView, recordId, a
     return () => {};
   }
   buildMarkers(ctx);
-  const initial = state.mode === 'source' ? claimId : attrId;
+  const initial = state.mode === 'source' ? claimId : state.mode === 'yaml' ? rowId : attrId;
   if (initial && state.rows.has(initial)) select(ctx, initial, { scrollPdf: true, scrollData: true });
   else setUrl(ctx);
 
@@ -192,7 +208,7 @@ function renderDataPane(ctx) {
   );
 
   closeRecordPanel(ctx);
-  const parts = state.mode === 'source' ? renderSourceBody(ctx) : [renderRecordBody(ctx)];
+  const parts = state.mode === 'source' ? renderSourceBody(ctx) : state.mode === 'yaml' ? renderYamlBody(ctx) : [renderRecordBody(ctx)];
   clear(dataPane).append(header, ...parts);
 }
 
@@ -433,6 +449,266 @@ function stepRecord(ctx, d) {
   if (next) switchRecord(ctx, next);
 }
 
+// ---------------------------------------------------------------- YAML view (outputs, assembled files)
+
+/**
+ * Documents of the YAML view: the whole files built from this extraction by `assemble` (review.assembled, added
+ * by the server) and each output (review.outputs). A row is a proxy of the record's attribute (Object.create:
+ * review state, sources, actions are the attribute's own) whose `id` is "<record>/<field>"; the same row object
+ * is used by the output and by every assembled file that includes it.
+ * doc = { key, kind, id, sub, yaml, rows, rowIds, valueAt: Map(line → { row, end }), childAt, otherAt, output?, assembled? }
+ */
+function yamlDocs(review, recordById, slug) {
+  const byId = new Map();
+  const docs = [];
+  const outDocs = [];
+  for (const o of review.outputs ?? []) {
+    const doc = { key: o.id, kind: 'output', id: o.id, output: o, yaml: o.yaml, rows: [], valueAt: new Map(), childAt: new Map(), otherAt: new Map() };
+    doc.sub = review.types?.find((t) => t.ref === o.type)?.name ?? o.type;
+    for (const line of o.lines) {
+      if (line.child) {
+        if (!doc.childAt.has(line.line)) doc.childAt.set(line.line, line);
+        continue;
+      }
+      const attr = recordById.get(line.record)?.attributes.find((a) => a.id === line.field);
+      if (!attr) continue;
+      const id = `${line.record}/${line.field}`;
+      const row = Object.create(attr, { id: { value: id, enumerable: true }, field: { value: attr.id } });
+      byId.set(id, row);
+      doc.rows.push(row);
+      doc.valueAt.set(line.line, { row, end: line.end });
+    }
+    outDocs.push(doc);
+  }
+  for (const a of review.assembled ?? []) {
+    const doc = { key: `@${a.id}`, kind: 'assembled', id: a.id, slug, sub: 'whole file', assembled: a, yaml: a.yaml ?? '', rows: [], valueAt: new Map(), childAt: new Map(), otherAt: new Map() };
+    for (const line of a.lines) {
+      if (line.extraction !== slug) {
+        if (!doc.otherAt.has(line.line)) doc.otherAt.set(line.line, line);
+      } else if (line.child) {
+        if (!doc.childAt.has(line.line)) doc.childAt.set(line.line, line);
+      } else {
+        const row = byId.get(`${line.record}/${line.field}`);
+        // an output used twice in the file: its values are reviewable at their first place only
+        if (!row || doc.rows.includes(row)) continue;
+        doc.rows.push(row);
+        doc.valueAt.set(line.line, { row, end: line.end });
+      }
+    }
+    docs.push(doc);
+  }
+  docs.push(...outDocs);
+  for (const d of docs) d.rowIds = new Set(d.rows.map((r) => r.id));
+  return { docs, byId };
+}
+
+function renderYamlBody(ctx) {
+  const { state } = ctx;
+  const doc = state.doc;
+  if (!doc) return [h('div.record-body', {}, h('p.empty', {}, 'This extraction has no outputs.'))];
+  const rows = doc.rows;
+  const all = [...state.yamlById.values()];
+  const sticky = h(
+    'div.record-sticky',
+    {},
+    h('div.record-title', {}, outputPicker(ctx), stickyEnd(ctx, ACTIONS.map((act) => act.progress?.(rows, all)))),
+    filterBar(ctx, rows),
+    shortcutHelp(ctx),
+  );
+  reserveStickySpace(ctx, sticky);
+
+  const text = doc.yaml.replace(/\n$/, '').split('\n');
+  const list = h('ol.attrs.yaml', { 'aria-label': `${doc.id} as YAML` });
+  for (let ln = 0; doc.yaml && ln < text.length; ) {
+    const at = doc.valueAt.get(ln);
+    const row = at?.row;
+    const end = at ? Math.max(ln, at.end) : ln;
+    const lines = text.slice(ln, end + 1);
+    const child = doc.childAt.get(ln);
+    const other = doc.otherAt.get(ln);
+    list.append(row && isVisible(state, row) ? yamlRow(ctx, row, rows.indexOf(row), lines, child) : yamlPlain(ctx, lines, child, row, other));
+    ln = end + 1;
+  }
+  return [h('div.record-body', {}, sticky, doc.kind === 'output' ? outputErrors(state, doc) : assembledStatus(doc), list)];
+}
+
+function outputErrors(state, doc) {
+  const o = doc.output;
+  if (!o.errors.length) return null;
+  return h(
+    'div.output-errors',
+    {},
+    h('strong', {}, `Not a valid ${doc.sub}`),
+    ' (the program would reject this output). Values the document does not give are left out; required ones show up here.',
+    h('ul', {}, o.errors.map((e) => h('li', {}, h('code', {}, e.path.join('.') || '(top level)'), ` ${e.message}`))),
+  );
+}
+
+const BLOCK_REASON = { unreviewed: 'not reviewed yet', outdated: 'changed since reviewed', rejected: 'marked incorrect', flagged: 'flagged', invalid: 'not valid against the target' };
+
+/** What `assemble` says about the whole file: unusable (errors), blocked (problems), or ready. */
+function assembledStatus(doc) {
+  const a = doc.assembled;
+  const file = h('code', {}, a.file);
+  if (a.errors.length) {
+    return h('div.output-errors', {}, h('strong', {}, 'Cannot build this file'), ' (', file, '):', h('ul', {}, a.errors.map((e) => h('li', {}, e))));
+  }
+  const blocked = Object.entries(a.blocked ?? {});
+  if (!blocked.length) return h('div.assembled-note.ready', {}, 'Built by assemble: ', file, ' plus the extractions it names. Every value is confirmed: ', h('code', {}, `ai-extractor assemble extractions/${a.file}`), ' writes this file.');
+  const others = a.problems.filter((p) => p.reason !== 'unreviewed');
+  return h(
+    'div.assembled-note',
+    { class: `assembled-note${others.length ? ' bad' : ''}` },
+    'Built by assemble: ', file, ' plus the extractions it names. ',
+    h('strong', {}, '"assemble" refuses it for now: '),
+    blocked.map(([r, n]) => `${n} ${n === 1 ? 'value' : 'values'} ${BLOCK_REASON[r] ?? r}`).join(', '),
+    '.',
+    a.omitted ? ` ${a.omitted} of them have no line here (not found / not applicable, so left out): review them By record.` : '',
+    others.length ? h('ul', {}, others.map((p) => h('li', {}, p.extraction && p.extraction !== doc.slug ? `${p.extraction}: ` : '', p.detail))) : null,
+  );
+}
+
+/** `  key: value` with the key set apart (indentation and "- " kept as they are). */
+function yamlText(line) {
+  const m = /^(\s*(?:- )*)([^\s:#][^:#]*?:)(\s.*|)$/.exec(line);
+  if (!m) return [line];
+  return [m[1], h('span.yaml-key', {}, m[2]), m[3]];
+}
+
+/** The record a list item / nested object line opens: hover shows its name and outlines its own sources. */
+function childHint(ctx, child) {
+  const r = child && ctx.state.recordById.get(child.record);
+  if (!r) return {};
+  return {
+    title: `${recordName(r)}${r.description ? `\n${r.description}` : ''}`,
+    on: { mouseenter: () => showRecordSources(ctx, r), mouseleave: () => showRecordSources(ctx, null) },
+  };
+}
+
+/**
+ * A line without a reviewable value here: structure (`orbits:`), run settings of an assembled file, a value from
+ * another extraction, or a value the filters hide (kept so the YAML reads whole).
+ */
+function yamlPlain(ctx, lines, child, hiddenRow, other) {
+  const hint = childHint(ctx, child);
+  const title = hiddenRow ? 'Hidden by the filters' : other ? `From extraction "${other.extraction}", output "${other.output}"` : hint.title;
+  return h(
+    'li.yaml-line',
+    { class: `yaml-line${hiddenRow ? ' filtered' : ''}${other ? ' other' : ''}`, title, on: hint.on },
+    h('code.yaml-code', {}, lines.flatMap((l, i) => [i ? '\n' : '', ...yamlText(l)])),
+  );
+}
+
+function yamlRow(ctx, item, i, lines, child) {
+  const { state } = ctx;
+  const color = PALETTE[i % PALETTE.length];
+  const row = h(
+    'li.attr.yaml-row',
+    {
+      class: `attr yaml-row status-${item.status}`,
+      tabindex: 0,
+      dataset: { attr: item.id },
+      style: { '--attr-color': color },
+      on: {
+        mouseenter: (e) => hover(ctx, [item.id], e),
+        mousemove: (e) => ctx.tooltip.move(e),
+        mouseleave: () => hover(ctx, []),
+        click: () => select(ctx, item.id === state.selected ? null : item.id, { scrollPdf: true }),
+        keydown: (e) => {
+          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            select(ctx, item.id, { scrollPdf: true });
+          }
+        },
+      },
+    },
+    h('span.attr-num', {}, String(i + 1)),
+    h('code.yaml-code', child ? childHint(ctx, child) : {}, lines.flatMap((l, k) => [k ? '\n' : '', ...yamlText(l)])),
+    h(
+      'span.attr-meta',
+      {},
+      item.note ? h('span.note-icon', { title: 'Has a note (hover to read)' }, 'ƒ') : null,
+      checkBadge(state, item),
+      h('span.status-badge', { class: `status-badge status-${item.status}`, title: STATUS_HELP[item.status] }, STATUS_LABEL[item.status]),
+    ),
+    h(
+      'span.attr-actions',
+      {},
+      ACTIONS.map((act) => act.badge?.(item)),
+      h(
+        'button.menu-btn',
+        {
+          type: 'button',
+          title: 'Actions (m)',
+          'aria-haspopup': 'menu',
+          'aria-expanded': 'false',
+          on: {
+            click: (e) => {
+              e.stopPropagation();
+              openMenu(ctx, item, e.currentTarget);
+            },
+          },
+        },
+        '⋯',
+      ),
+    ),
+  );
+  row._index = i + 1;
+  state.rows.set(item.id, row);
+  return row;
+}
+
+/** ‹ [document ▾] ›: which YAML is shown, a whole assembled file or one output (‹ › and [ ] step through them). */
+function outputPicker(ctx) {
+  const { state } = ctx;
+  const docs = state.yamlDocs;
+  const d = state.doc;
+  const i = docs.indexOf(d);
+  const group = d.kind === 'assembled' ? 'File' : 'Output';
+  const label = h('span.record-pick-main', {}, h('span.record-pick-label', {}, d.id), h('span.output-type', {}, d.sub));
+  if (docs.length < 2) return h('div.record-picker', { title: `${group} "${d.id}"` }, h('span.record-pick.static', {}, h('span.record-pick-group', {}, group), label));
+  const option = (x) => h('option', { value: x.key, selected: x === d }, x.id);
+  const files = docs.filter((x) => x.kind === 'assembled');
+  const outs = docs.filter((x) => x.kind === 'output');
+  return h(
+    'div.record-picker',
+    {},
+    h('button.record-step', { type: 'button', title: 'Previous ([)', disabled: i <= 0, on: { click: () => stepOutput(ctx, -1) } }, '‹'),
+    h(
+      'label.record-pick.output-pick',
+      { title: d.kind === 'assembled' ? `The whole file built from ${d.assembled.file} (as the program reads it)` : `Output ${outs.indexOf(d) + 1} of ${outs.length} (a ${d.output.type})` },
+      h('span.record-pick-group', {}, group),
+      h(
+        'select.output-select',
+        { on: { change: (e) => switchOutput(ctx, docs.find((x) => x.key === e.target.value)) } },
+        files.length ? h('optgroup', { label: 'Whole files (assemble)' }, files.map(option)) : null,
+        h('optgroup', { label: 'Outputs of this extraction' }, outs.map(option)),
+      ),
+      h('span.output-type', {}, d.sub),
+    ),
+    h('button.record-step', { type: 'button', title: 'Next (])', disabled: i >= docs.length - 1, on: { click: () => stepOutput(ctx, 1) } }, '›'),
+  );
+}
+
+function stepOutput(ctx, d) {
+  const docs = ctx.state.yamlDocs;
+  const next = docs[docs.indexOf(ctx.state.doc) + d];
+  if (next) switchOutput(ctx, next);
+}
+
+function switchOutput(ctx, doc) {
+  const { state } = ctx;
+  if (!doc || doc === state.doc) return;
+  state.doc = doc;
+  state.selected = null;
+  ctx.tooltip.hide();
+  renderDataPane(ctx);
+  ctx.dataPane.scrollTop = 0;
+  buildMarkers(ctx);
+  setUrl(ctx);
+  refreshDetails(ctx);
+}
+
 // ---------------------------------------------------------------- next to review (U)
 
 const needsReview = (item) => ACTIONS.some((act) => (item.isClaim ? act.claimNeedsReview?.(item) : act.needsReview?.(item)));
@@ -452,6 +728,20 @@ function nextToReview(ctx) {
     const [rest, before] = after(state.claimList, state.selected);
     hit = [...rest, ...before].find((c) => isVisible(state, c) && needsReview(c));
     if (hit) return select(ctx, hit.id, { scrollPdf: true, scrollData: true });
+  } else if (state.mode === 'yaml') {
+    const docs = state.yamlDocs;
+    const di = docs.indexOf(state.doc);
+    const [rest, before] = after(state.doc?.rows ?? [], state.selected);
+    const order = [
+      ...rest.map((a) => [state.doc, a]),
+      ...[...docs.slice(di + 1), ...docs.slice(0, di)].flatMap((d) => d.rows.map((a) => [d, a])),
+      ...before.map((a) => [state.doc, a]),
+    ];
+    hit = order.find(([, a]) => isVisible(state, a) && needsReview(a));
+    if (hit) {
+      if (hit[0] !== state.doc) switchOutput(ctx, hit[0]);
+      return select(ctx, hit[1].id, { scrollPdf: true, scrollData: true });
+    }
   } else if (state.record) {
     const recs = state.review.records;
     const ri = recs.indexOf(state.record);
@@ -467,7 +757,7 @@ function nextToReview(ctx) {
       return select(ctx, hit[1].id, { scrollPdf: true, scrollData: true });
     }
   }
-  const all = state.mode === 'source' ? state.claimList : state.review.records.flatMap((r) => r.attributes);
+  const all = state.mode === 'source' ? state.claimList : state.mode === 'yaml' ? [...state.yamlById.values()] : state.review.records.flatMap((r) => r.attributes);
   const hidden = all.filter((x) => !isVisible(state, x) && needsReview(x)).length;
   toast(hidden ? `Nothing left to review in the rows shown (${hidden} hidden by the filters).` : 'Nothing left to review.');
 }
@@ -645,19 +935,28 @@ function switchView(ctx, mode, target = {}) {
   const { state } = ctx;
   if (mode === state.mode && !target.recordId && !target.claimId) return;
   if (mode === 'source' && !state.claimById.size) return;
+  if (mode === 'yaml' && !state.hasYaml) return;
   const from = state.selected ? itemById(state, state.selected) : null;
   let sel = null;
   if (mode === 'source') {
     sel = target.claimId ?? (from && !from.isClaim ? from.claim : null);
+  } else if (mode === 'yaml') {
+    // a value → its line; a claim → the line of a record using it (in the current output if possible)
+    const uses = from?.isClaim ? from.uses : from ? [from] : [];
+    const ids = uses.map((a) => `${a.recordId}/${a.field ?? a.id}`).filter((id) => state.yamlById.has(id));
+    const here = ids.find((id) => state.doc?.rowIds.has(id));
+    sel = here ?? ids[0] ?? null;
+    if (sel && !here) state.doc = state.yamlDocs.find((d) => d.kind === 'output' && d.rowIds.has(sel)) ?? state.doc;
   } else {
     const claim = from?.isClaim ? from : null;
     const users = claim?.uses.map((a) => a.recordId) ?? [];
     const recId = target.recordId ?? (claim ? (users.includes(state.record?.id) ? state.record.id : users[0]) : state.record?.id);
     state.record = state.recordById.get(recId) ?? state.record;
-    sel = target.attrId ?? claim?.field ?? null;
+    sel = target.attrId ?? claim?.field ?? from?.field ?? null;
+    if (!claim && from?.field && !target.recordId) state.record = state.recordById.get(from.recordId) ?? state.record;
   }
   state.mode = mode;
-  localStorage.setItem(VIEW_KEY, mode);
+  localStorage.setItem(state.hasYaml ? TYPED_VIEW_KEY : VIEW_KEY, mode);
   state.selected = null;
   ctx.menu.close();
   ctx.tooltip.hide();
@@ -678,11 +977,18 @@ function switchView(ctx, mode, target = {}) {
 
 /** The rows the current view can show, in order (before filters). */
 function items(state) {
+  if (state.mode === 'yaml') return state.doc?.rows ?? [];
   return state.mode === 'source' ? state.claimList : (state.record?.attributes ?? []);
 }
 
 function itemById(state, id) {
+  if (state.mode === 'yaml') return state.yamlById.get(id) ?? null;
   return state.mode === 'source' ? state.claimById.get(id) : state.record?.attributes.find((a) => a.id === id);
+}
+
+/** Views this review has: YAML only for extractions with outputs. */
+function viewIds(hasYaml) {
+  return hasYaml ? ['yaml', 'source', 'record'] : ['source', 'record'];
 }
 
 /** Deep link for the current view and selection (replaceState: switching views never reloads the PDF). */
@@ -690,7 +996,9 @@ function setUrl(ctx) {
   const { state } = ctx;
   const enc = encodeURIComponent;
   const url =
-    state.mode === 'source'
+    state.mode === 'yaml'
+      ? `#/y/${enc(ctx.slug)}/${enc(state.doc?.key ?? '')}${state.selected ? `/${enc(state.selected)}` : ''}`
+      : state.mode === 'source'
       ? `#/s/${enc(ctx.slug)}${state.selected ? `/${enc(state.selected)}` : ''}`
       : `#/r/${enc(ctx.slug)}${state.record ? `/${enc(state.record.id)}` : ''}${state.selected ? `/${enc(state.selected)}` : ''}`;
   history.replaceState(null, '', url);
@@ -765,6 +1073,7 @@ const SHARING_FILTER = {
 };
 const FILTERS = {
   record: [STATUS_FILTER, ...ACTIONS.map((act) => act.filter).filter(Boolean)],
+  yaml: [STATUS_FILTER, ...ACTIONS.map((act) => act.filter).filter(Boolean)],
   source: [STATUS_FILTER, SHARING_FILTER, ...ACTIONS.map((act) => act.claimFilter).filter(Boolean)],
 };
 
@@ -857,7 +1166,10 @@ function rerender(ctx) {
   refreshDetails(ctx);
 }
 
+const FLAT_ONLY = ['csv', 'schema.json'];
+const TYPED_ONLY = ['yaml'];
 const EXPORTS = [
+  ['yaml', 'YAML', 'The target documents (outputs), as YAML'],
   ['json', 'JSON', 'Typed values per record (JSON)'],
   ['csv', 'CSV', 'One row per record (CSV)'],
   ['schema.json', 'Schema', 'JSON Schema of the JSON export (generate pydantic/TypeScript types from it)'],
@@ -1201,7 +1513,8 @@ function onKeyDown(ctx, e) {
   if (!e.ctrlKey && !e.metaKey && !e.altKey) {
     if (e.key === 'v') {
       e.preventDefault();
-      return switchView(ctx, state.mode === 'source' ? 'record' : 'source');
+      const ids = viewIds(state.hasYaml);
+      return switchView(ctx, ids[(ids.indexOf(state.mode) + 1) % ids.length]);
     }
     if (e.key === '?') return toggleShortcuts(ctx);
     if (e.key === 'u') {
@@ -1209,6 +1522,7 @@ function onKeyDown(ctx, e) {
       return nextToReview(ctx);
     }
     if ((e.key === '[' || e.key === ']') && state.mode === 'record') return stepRecord(ctx, e.key === ']' ? 1 : -1);
+    if ((e.key === '[' || e.key === ']') && state.mode === 'yaml') return stepOutput(ctx, e.key === ']' ? 1 : -1);
   }
   if (state.selected && !e.ctrlKey && !e.metaKey && !e.altKey) {
     const attr = itemById(state, state.selected);

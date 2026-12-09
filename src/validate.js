@@ -15,8 +15,10 @@ import crypto from 'node:crypto';
 import { FILES, readJson, writeJson, exists, extractionDir, defaultRoot } from './store.js';
 import { normalizeText, compactText, valueAppearsIn } from './text.js';
 import { literalParts } from './types.js';
-import { compileField, checkFieldValue } from './schema.js';
+import { compileField, checkFieldValue, acceptsNull } from './schema.js';
 import { compileChecks, runChecks, describeCheck, CHECK_STATUSES } from './checks.js';
+import { declareTargets, makeTypeResolver, loadTargets } from './targets.js';
+import { buildOutputs } from './outputs.js';
 import { claimBasis, useBasis, fingerprintOf, attachSnapshot, applyAudit, readAudit, canonicalJson } from './audit.js';
 
 export const REVIEW_VERSION = 4;
@@ -27,6 +29,9 @@ export const DECLARABLE = ['not_found', 'not_applicable'];
 export const CONTEXT_KEYS = ['id', 'words', 'quote', 'kind', 'label', 'in'];
 export const CLAIM_KEYS = ['id', 'field', 'value', 'note', 'interpreted', 'computed', 'status', 'unit', 'sources'];
 export const RECORD_KEYS = ['id', 'label', 'group', 'description', 'sources', 'values'];
+/** Extra record keys in an extraction with "targets" (typed records). */
+export const TYPED_RECORD_KEYS = ['type', 'children'];
+export const OUTPUT_KEYS = ['id', 'record'];
 
 /** Expand single-page word refs syntactically ("p3:4-6" → p3:4, p3:5, p3:6), so equal spans compare equal. */
 export function wordKeys(words) {
@@ -119,9 +124,13 @@ function quoteMatches(quote, actual) {
  *
  * extraction.json: contexts (cited labels) → claims (one value for one field, with citations)
  * → records (field → claim). Each record's `attributes` in the review are derived from its claims.
+ *
+ * With `targets` (src/targets.js), records are typed by a target JSON Schema: their fields come from the
+ * type's properties (values keyed by property), object properties are child records, and `outputs` name the
+ * root records. `targets` here = Map(target id → { schema, sha256 }) as read by loadTargets.
  * @returns {{ review: object, errors: string[] }} errors = structural problems with the extraction file
  */
-export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
+export function buildReview(wordsDoc, extraction, { events = [], targets: loadedTargets = null } = {}) {
   const errors = [];
   const warnings = [];
   if (!isObj(extraction)) {
@@ -137,10 +146,41 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
   const fields = [];
   const fieldMap = new Map();
   const rawFields = new Map(); // as written, for fingerprints
-  if (!Array.isArray(extraction.fields) || !extraction.fields.length) {
+  const typed = extraction.targets !== undefined;
+  let targets = new Map();
+  let typeOf = () => null;
+  const usedTypes = []; // resolved record types, in first-use order
+  if (typed) {
+    if (extraction.fields !== undefined) errors.push('"fields" and "targets" cannot be combined: with targets, fields come from the record types');
+    targets = declareTargets(extraction.targets, loadedTargets, errors);
+    const resolve = makeTypeResolver(targets, errors);
+    typeOf = (ref, where) => {
+      const t = resolve(ref, where);
+      if (t && !usedTypes.includes(t)) usedTypes.push(t);
+      return t;
+    };
+    arr(extraction.records).forEach((rec, ri) => {
+      if (!isObj(rec)) return;
+      if (rec.type === undefined) errors.push(`records[${ri}] ("${rec.id ?? ri}"): missing "type" (every record of an extraction with targets is typed, e.g. "${[...targets.keys()][0] ?? 'target'}#/$defs/…")`);
+      else typeOf(rec.type, `records[${ri}] ("${rec.id ?? ri}")`);
+    });
+    arr(extraction.checks).forEach((c, ci) => {
+      if (isObj(c) && typeof c.for === 'string') typeOf(c.for, `checks[${ci}] (${c.id})`);
+    });
+    for (const t of usedTypes) {
+      for (const f of t.fields.values()) {
+        const specErrors = compileField({ id: f.id, name: f.name, ...(f.description ? { description: f.description } : {}), unit: f.unit, schema: f.schema }).errors;
+        errors.push(...specErrors.map((e) => `type "${t.ref}", property "${f.property}": ${e}`));
+        const field = { ...f, valid: specErrors.length === 0 };
+        fieldMap.set(f.id, field);
+        rawFields.set(f.id, f);
+        fields.push(field);
+      }
+    }
+  } else if (!Array.isArray(extraction.fields) || !extraction.fields.length) {
     errors.push('"fields" must be a non-empty array declaring every attribute (id, name, unit, schema)');
   }
-  (Array.isArray(extraction.fields) ? extraction.fields : []).forEach((f, fi) => {
+  (!typed && Array.isArray(extraction.fields) ? extraction.fields : []).forEach((f, fi) => {
     const where = `fields[${fi}]`;
     if (!f || typeof f !== 'object' || typeof f.id !== 'string' || !f.id) {
       errors.push(`${where}: needs a string "id"`);
@@ -220,7 +260,14 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
   };
 
   // ---- cross-field checks: parsed and statically checked once, run per record
-  const checks = compileChecks(extraction.checks, fieldMap, errors, (list, where, issues) => expand(list, where, issues));
+  const scope = typed
+    ? (c) => {
+        if (typeof c.for !== 'string') return { error: '"for" is required: the record type the check runs on (its refs are that type\'s property names)' };
+        const t = typeOf(c.for, `check "${c.id}"`);
+        return t ? { map: new Map([...t.fields].map(([prop, f]) => [prop, fieldMap.get(f.id)])) } : { error: `unknown record type ${JSON.stringify(c.for)}` };
+      }
+    : null;
+  const checks = compileChecks(extraction.checks, fieldMap, errors, (list, where, issues) => expand(list, where, issues), { scope });
 
   // ---- claims: one value for one field, reviewed once however many records use it
   const claims = new Map();
@@ -237,7 +284,13 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
     }
     unknownKeys(c, CLAIM_KEYS, cw, errors);
     const field = fieldMap.get(c.field);
-    if (fieldMap.size && !field) errors.push(`${cw}: "field" ${JSON.stringify(c.field)} is not declared in "fields"`);
+    if (fieldMap.size && !field) {
+      errors.push(
+        typed
+          ? `${cw}: "field" ${JSON.stringify(c.field)} is not a field of any record type (field ids are "<type>.<property>": ${[...fieldMap.keys()].slice(0, 4).map((k) => `"${k}"`).join(', ')}…)`
+          : `${cw}: "field" ${JSON.stringify(c.field)} is not declared in "fields"`,
+      );
+    }
     const out = reviewClaim(c, field, cw, errors, expand);
     const valueWords = arr(c.sources)
       .filter((s) => isObj(s) && !('context' in s) && (s.role ?? 'value') === 'value')
@@ -295,44 +348,137 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
     const id = String(rec.id ?? `r${ri}`);
     if (recordIds.has(id)) errors.push(`${where}: duplicate record id "${id}"`);
     recordIds.add(id);
-    unknownKeys(rec, RECORD_KEYS, `${where} ("${id}")`, errors);
+    unknownKeys(rec, typed ? [...RECORD_KEYS, ...TYPED_RECORD_KEYS] : RECORD_KEYS, `${where} ("${id}")`, errors);
     if (!rec.label) errors.push(`${where}: missing "label"`);
     const sourceIssues = [];
     const sources = expand(rec.sources, where, sourceIssues, { contextOnly: true });
     errors.push(...sourceIssues.map((i) => `${where} ("${id}") sources: ${i}`));
 
-    if (!isObj(rec.values)) errors.push(`${where} ("${id}"): "values" must be an object mapping every field id to a claim id`);
+    const type = typed ? typeOf(rec.type, `${where} ("${id}")`) : null;
+    if (!isObj(rec.values)) errors.push(`${where} ("${id}"): "values" must be an object mapping ${typed ? 'properties of its type' : 'every field id'} to a claim id`);
     const values = isObj(rec.values) ? rec.values : {};
-    for (const k of Object.keys(values)) {
-      if (fieldMap.size && !fieldMap.has(k)) errors.push(`${where}.values: "${k}" is not declared in "fields"`);
+    // slots = [key in "values", field, required]; flat: every declared field, all required
+    let slots = fields.map((f) => [f.id, f, true]);
+    if (typed) {
+      slots = type ? [...type.fields].map(([prop, f]) => [prop, fieldMap.get(f.id), type.required.has(prop)]) : [];
+      if (type) {
+        for (const k of Object.keys(values)) {
+          if (type.children.has(k)) errors.push(`${where}.values: "${k}" is an object in ${type.ref}; put the record id(s) in "children"`);
+          else if (!type.fields.has(k)) errors.push(`${where}.values: "${k}" is not a property of ${type.ref}`);
+        }
+      }
+    } else {
+      for (const k of Object.keys(values)) {
+        if (fieldMap.size && !fieldMap.has(k)) errors.push(`${where}.values: "${k}" is not declared in "fields"`);
+      }
     }
     const attributes = [];
-    for (const f of fields) {
-      const cid = values[f.id];
+    for (const [key, f, required] of slots) {
+      const cid = values[key];
       if (cid === undefined) {
-        errors.push(`${where} ("${id}"): field "${f.id}" is missing from "values"; point it at a claim (a value, or status "not_found" / "not_applicable")`);
+        if (required) {
+          errors.push(
+            `${where} ("${id}"): ${typed ? `required property "${key}" of ${type.ref}` : `field "${f.id}"`} is missing from "values"; point it at a claim (a value, or status "not_found" / "not_applicable")`,
+          );
+        }
         continue;
       }
       const claim = claims.get(cid);
       if (!claim) {
-        errors.push(`${where}.values.${f.id}: unknown claim ${JSON.stringify(cid)}`);
+        errors.push(`${where}.values.${key}: unknown claim ${JSON.stringify(cid)}`);
         continue;
       }
       if (claim.field !== f.id) {
-        errors.push(`${where}.values.${f.id}: claim "${cid}" is for field "${claim.field}"`);
+        errors.push(`${where}.values.${key}: claim "${cid}" is for field "${claim.field}"${typed ? `, not "${f.id}"` : ''}`);
         continue;
       }
       if (!claim.usedBy.includes(id)) claim.usedBy.push(id);
-      attributes.push({ id: f.id, claim: cid, value: claim.value, status: claim.status, issues: [] });
+      attributes.push({ id: f.id, ...(typed ? { key } : {}), claim: cid, value: claim.value, status: claim.status, issues: [] });
     }
-    return { id, label: rec.label ?? id, group: rec.group ?? null, description: rec.description ?? null, sources, attributes, raw: rec };
+    return { id, label: rec.label ?? id, group: rec.group ?? null, description: rec.description ?? null, type, sources, attributes, raw: rec };
   });
+
+  // ---- typed records form trees (children) whose roots are the outputs
+  const outputs = [];
+  if (typed) {
+    const byId = new Map(records.filter(Boolean).map((r) => [r.id, r]));
+    const parent = new Map();
+    for (const [ri, r] of records.entries()) {
+      if (!r) continue;
+      const where = `records[${ri}] ("${r.id}")`;
+      const given = r.raw.children;
+      r.children = {};
+      if (given !== undefined && !isObj(given)) {
+        errors.push(`${where}: "children" must be an object mapping object properties of its type to record id(s)`);
+        continue;
+      }
+      if (!r.type) continue;
+      for (const k of Object.keys(given ?? {})) {
+        if (!r.type.children.has(k)) errors.push(`${where}.children: "${k}" is not an object property of ${r.type.ref}${r.type.fields.has(k) ? ' (it is a value: put a claim id in "values")' : ''}`);
+      }
+      for (const [prop, slot] of r.type.children) {
+        const v = given?.[prop];
+        if (v === undefined) {
+          if (r.type.required.has(prop)) errors.push(`${where}: required property "${prop}" of ${r.type.ref} is missing from "children" (a record id${slot.many ? ' list' : ''} of type ${slot.type})`);
+          continue;
+        }
+        if (slot.many ? !Array.isArray(v) || v.some((x) => typeof x !== 'string') : typeof v !== 'string') {
+          errors.push(`${where}.children.${prop}: must be ${slot.many ? 'an array of record ids' : 'a record id'}`);
+          continue;
+        }
+        const ids = slot.many ? v : [v];
+        for (const cid of ids) {
+          const child = byId.get(cid);
+          if (!child) errors.push(`${where}.children.${prop}: unknown record ${JSON.stringify(cid)}`);
+          else if (child.type && child.type.ref !== slot.type) errors.push(`${where}.children.${prop}: record "${cid}" is a ${child.type.ref}, expected ${slot.type}`);
+          else if (cid === r.id) errors.push(`${where}.children.${prop}: a record cannot be its own child`);
+          else if (parent.has(cid)) errors.push(`${where}.children.${prop}: record "${cid}" is already a child of "${parent.get(cid)}" (records form a tree)`);
+          else parent.set(cid, r.id);
+        }
+        r.children[prop] = v;
+      }
+    }
+    // cycles: walk up from every record
+    for (const r of byId.values()) {
+      const seen = new Set([r.id]);
+      for (let p = parent.get(r.id); p !== undefined; p = parent.get(p)) {
+        if (seen.has(p)) {
+          errors.push(`records "${[...seen].join('", "')}" form a cycle through "children"`);
+          break;
+        }
+        seen.add(p);
+      }
+    }
+    const outIds = new Set();
+    if (extraction.outputs !== undefined && !Array.isArray(extraction.outputs)) errors.push('"outputs" must be an array of { id, record }');
+    arr(extraction.outputs).forEach((o, oi) => {
+      const where = `outputs[${oi}]`;
+      if (!isObj(o) || typeof o.id !== 'string' || !o.id) {
+        errors.push(`${where}: needs a string "id"`);
+        return;
+      }
+      unknownKeys(o, OUTPUT_KEYS, `${where} (${o.id})`, errors);
+      if (outIds.has(o.id)) errors.push(`${where}: duplicate output id "${o.id}"`);
+      outIds.add(o.id);
+      const r = byId.get(o.record);
+      if (!r) errors.push(`${where} (${o.id}): unknown record ${JSON.stringify(o.record)}`);
+      else if (parent.has(r.id)) errors.push(`${where} (${o.id}): record "${r.id}" is a child of "${parent.get(r.id)}"; an output is the root of a tree`);
+      else outputs.push({ id: o.id, record: r.id, type: r.type?.ref ?? null });
+    });
+    if (!outputs.length && !arr(extraction.outputs).length) warnings.push('no "outputs": name the root record(s) to build target documents from');
+    for (const r of byId.values()) {
+      if (!parent.has(r.id) && !outputs.some((o) => o.record === r.id)) warnings.push(`record "${r.id}" is neither an output nor a child of another record`);
+    }
+    for (const r of byId.values()) r.parent = parent.get(r.id) ?? null;
+  } else {
+    for (const k of ['outputs']) if (extraction[k] !== undefined) errors.push(`"${k}" only applies to extractions with "targets"`);
+  }
 
   // Checks run per record on that record's values. All of them see pre-check statuses (order-independent);
   // a failure flags the *claims* whose values it used, so every record sharing a wrong claim shows it.
   const live = records.filter(Boolean);
   for (const r of live) {
-    r.checks = runChecks(r.attributes, checks);
+    r.checks = runChecks(r.attributes, typed ? checks.filter((c) => c.for === r.type?.ref) : checks);
     for (const a of r.attributes) {
       if (!a.issues.length) continue;
       const claim = claims.get(a.claim);
@@ -362,6 +508,8 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
       description: r.raw.description ?? null,
       sources: r.raw.sources ?? null,
       contexts: citedContexts(r.raw.sources),
+      // typed records: where the record sits in its tree is part of what it is
+      ...(typed ? { type: r.type?.ref ?? null, parent: r.parent ?? null } : {}),
     };
     r.attributes = r.attributes.map((a) => {
       const c = claims.get(a.claim);
@@ -370,6 +518,7 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
       const snapshot = { basis, claim: c.id, value: c.value, field: rawFields.get(a.id) ?? null };
       return attachSnapshot({
         id: a.id,
+        ...(a.key !== undefined ? { property: a.key } : {}),
         claim: c.id,
         sharedWith: c.usedBy.filter((x) => x !== r.id),
         name: c.name,
@@ -387,6 +536,16 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
       }, snapshot);
     });
   }
+  // Outputs: the nested target documents (src/outputs.js), built from the final attributes.
+  const builtOutputs = typed
+    ? buildOutputs(
+        live.map((r) => ({ id: r.id, type: r.type?.ref ?? null, attributes: r.attributes, children: r.children })),
+        new Map(usedTypes.map((t) => [t.ref, t])),
+        targets,
+        outputs,
+        errors,
+      )
+    : [];
   for (const c of claims.values()) if (!c.usedBy.length) warnings.push(`claim "${c.id}" is not used by any record`);
   for (const c of contexts.values()) if (!c.used) warnings.push(`context "${c.id}" is not referenced`);
 
@@ -435,7 +594,20 @@ export function buildReview(wordsDoc, extraction, { events = [] } = {}) {
     })),
     // The status is not hashed (it follows from what is), but shown when a claim changed.
     claims: [...claims.values()].map(({ raw, valueWords, location, basis, ...c }) => attachSnapshot(c, { basis, status: c.status })),
-    records: live.map(({ raw, ...r }) => r),
+    records: live.map(({ raw, type, ...r }) => (typed ? { ...r, type: type?.ref ?? null } : r)),
+    ...(typed
+      ? {
+          targets: [...targets.values()].map(({ schema, ...t }) => t),
+          types: usedTypes.map((t) => ({
+            ref: t.ref,
+            name: t.name,
+            fields: [...t.fields.values()].map((f) => f.id),
+            children: Object.fromEntries([...t.children].map(([k, c]) => [k, c])),
+            required: [...t.required],
+          })),
+          outputs: builtOutputs,
+        }
+      : {}),
   };
   applyAudit(review, events);
   return { review, errors };
@@ -512,8 +684,16 @@ function reviewClaim(claim, field, where, errors, expand) {
     if (issues.length || sourceProblems) status = 'flagged';
   } else {
     if (valueSources.length === 0) issues.push('No source with role "value"');
-    if (value === null) issues.push('Value is null; use status "not_found" or "not_applicable"');
-    else if (field?.valid) issues.push(...checkFieldValue(field, value));
+    // A typed field whose target property accepts null can take null as a real value (e.g. "altitude from
+    // terrain data" → alt_m: null); that is not the same as not_found / not_applicable.
+    const nullable = value === null && field?.valid && field.property !== undefined && acceptsNull(field);
+    if (value === null && !nullable) {
+      issues.push(
+        field?.property !== undefined
+          ? `Value is null, which ${field.type} does not accept for "${field.property}"; use status "not_found" or "not_applicable"`
+          : 'Value is null; use status "not_found" or "not_applicable"',
+      );
+    } else if (field?.valid && value !== null) issues.push(...checkFieldValue(field, value));
     if (issues.length || sourceProblems) {
       status = 'flagged';
     } else {
@@ -529,6 +709,13 @@ function reviewClaim(claim, field, where, errors, expand) {
         issues.push(`"${marked}": true requires a "note" explaining ${computed ? 'the formula or conversion' : 'the interpretation'}`);
       } else if (marked) {
         status = marked;
+      } else if (value === null) {
+        // null never appears literally: the note says what in the document means it
+        if (note) status = 'interpreted';
+        else {
+          status = 'flagged';
+          issues.push(`null is a real value for "${field.property}" (${field.description ?? 'see the target schema'}); add a "note" saying which words in the document mean it`);
+        }
       } else if (field?.valid ? appearsLiterally(field, value, valueText) : valueAppearsIn(value, valueText)) {
         status = 'literal';
       } else if (note) {
@@ -569,8 +756,9 @@ export async function validateExtraction({ slug, root = defaultRoot(), write = t
     return { slug, review: null, errors: [`${FILES.extraction} is not valid JSON: ${e.message}`] };
   }
   const audit = await readAudit(dir);
-  const { review, errors } = buildReview(wordsDoc, extraction, { events: audit.events });
-  errors.push(...audit.errors);
+  const targets = extraction?.targets !== undefined ? await loadTargets(dir, extraction.targets) : null;
+  const { review, errors } = buildReview(wordsDoc, extraction, { events: audit.events, targets: targets?.loaded });
+  errors.push(...(targets?.errors ?? []), ...audit.errors);
 
   const pdfPath = path.join(dir, FILES.pdf);
   if (await exists(pdfPath)) {

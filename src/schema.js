@@ -19,10 +19,10 @@ export function loadDefs() {
 }
 
 /** A configured Ajv: strict (unknown keywords are errors), `unit` annotation keyword, shared defs. */
-export function createAjv() {
+export function createAjv(options = {}) {
   // strictTypes is off: `{"$ref": "ai-extractor:range", "properties": {…}}` and anyOf branches
   // without "type" are normal JSON Schema; everything else in strict mode stays on.
-  const ajv = new Ajv2020({ strict: true, strictTypes: false, allErrors: true, verbose: true });
+  const ajv = new Ajv2020({ strict: true, strictTypes: false, allErrors: true, verbose: true, ...options });
   ajv.addKeyword({ keyword: 'unit', metaSchema: { type: 'string', pattern: UNIT_PATTERN } });
   ajv.addSchema(loadDefs());
   return ajv;
@@ -80,11 +80,16 @@ function at(instancePath) {
   );
 }
 
-/** Ajv errors → readable lines: `value.min must be >= 0 (minimum)`. */
-export function formatErrors(errors = []) {
+/** The Ajv errors formatErrors reports, in the same order (branch errors of a failed anyOf/oneOf dropped). */
+export function keptErrors(errors = []) {
   const groups = errors.filter((e) => e.keyword === 'anyOf' || e.keyword === 'oneOf');
   // Branch errors of a failed anyOf/oneOf are noise; the group error summarizes them.
-  const kept = errors.filter((e) => !groups.some((g) => g !== e && e.schemaPath.startsWith(`${g.schemaPath}/`)));
+  return errors.filter((e) => !groups.some((g) => g !== e && e.schemaPath.startsWith(`${g.schemaPath}/`)));
+}
+
+/** Ajv errors → readable lines: `value.min must be >= 0 (minimum)`. */
+export function formatErrors(errors = []) {
+  const kept = keptErrors(errors);
   return kept.map((e) => {
     let msg = e.message;
     switch (e.keyword) {
@@ -118,4 +123,51 @@ export function checkFieldValue(field, value) {
   if (!validate) return [];
   if (!validate(value)) return formatErrors(validate.errors);
   return rangeIssues(field, value);
+}
+
+/** Does the field's schema accept null as a value? (Target properties like `"type": ["number", "null"]`.) */
+export function acceptsNull(field) {
+  const validate = compiled.get(field.schema) ?? compileField(field).validate;
+  return !!validate && validate(null) === true;
+}
+
+const targetAjv = new Map(); // target sha256 → { ajv, id } | { error }
+const targetCompiled = new Map(); // `${sha}${pointer}` → validate
+
+/**
+ * Validator for a type of a target schema (whole-object checks: required, additionalProperties, …).
+ * One Ajv per target file (same strict options as fields). A target that does not compile is a structural error.
+ */
+export function targetValidator(target, pointer, errors) {
+  const key = target.sha256 ?? JSON.stringify(target.schema).length + target.id;
+  let t = targetAjv.get(key);
+  if (!t) {
+    const id = typeof target.schema.$id === 'string' ? target.schema.$id : `ai-extractor-target:${target.id}`;
+    try {
+      // strictRequired (on with strict: true) lints how a schema is *written*: it rejects the standard
+      // `if: … then: { required: [x] }` pattern when x is declared in "properties" elsewhere. Target schemas are
+      // written by other people for their own programs, so that lint is set back to Ajv's default (off).
+      // Every data check is unchanged. Field schemas (written by the AI) keep it.
+      const ajv = createAjv({ strictRequired: false });
+      ajv.addSchema({ ...target.schema, $id: id });
+      t = { ajv, id };
+    } catch (e) {
+      t = { error: e.message };
+    }
+    targetAjv.set(key, t);
+  }
+  if (t.error) {
+    errors.push(`target "${target.id}" (${target.file}) does not compile as JSON Schema: ${t.error}`);
+    return null;
+  }
+  const ck = `${key}${pointer}`;
+  if (!targetCompiled.has(ck)) {
+    try {
+      targetCompiled.set(ck, t.ajv.compile({ $ref: `${t.id}${pointer}` }));
+    } catch (e) {
+      errors.push(`target "${target.id}": type ${pointer} does not compile: ${e.message}`);
+      targetCompiled.set(ck, null);
+    }
+  }
+  return targetCompiled.get(ck);
 }

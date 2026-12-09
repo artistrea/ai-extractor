@@ -154,6 +154,68 @@ Rules:
 - Add `minimum` / `maximum` when the domain is known (percentages 0..100, counts ≥ 1), so impossible
   values are caught.
 
+## 3b. Or: fill a target schema (a program's input format)
+
+When the data feeds a program whose input format has a JSON Schema (a simulator's parameter file, say), the user
+may point you at that schema. Then the records follow the schema's types instead of fields you declare, and the
+result is the program's own format: the viewer shows it as YAML, `export --format yaml` writes it, and a person
+can `assemble` it into a complete input file.
+
+1. Copy the schema into the extraction folder and leave it unchanged: `extractions/<slug>/targets/<name>.schema.json`.
+   Read it all: its `$defs` are the object types (a system, a link, a station…). Property `description`s say what
+   each value means, and units are often in the property name (`altitude_km`, `gain_dBi`).
+2. Use `"targets"` instead of `"fields"`: `"targets": [{ "id": "sim", "schema": "targets/<name>.schema.json" }]`.
+3. Each record has a `type`: the target id plus a JSON pointer to an object type, e.g. `"sim#/$defs/station"`.
+   Its fields are that type's properties whose schema is not an object. In `values`, key them by property name
+   (`"altitude_km": "<claim id>"`). A claim's `field` is `<type name>.<property>`, where the type name is the
+   pointer's last segment: `"station.altitude_km"`. The value schema, enum values and description all come
+   from the target, so you don't declare them.
+4. Object properties (a nested object, or a list of objects) are child records: `"children": { "antenna":
+   "<record id>", "beams": ["<id>", "<id>"] }`. Records form trees. A child has one parent and must have the
+   type the property expects.
+5. `"outputs": [{ "id": "<short id>", "record": "<root record id>" }]` names the objects this document describes,
+   one per root. Fill only what **this** document gives. Don't build the program's whole file, and don't
+   fill settings that belong to a run rather than to the document (simulation time, random seeds, strategy
+   choices, scenario names). A person adds those in an assemble file. If the document describes two separate
+   objects (say, a system and a station), give two outputs.
+6. Coverage follows the target's `required`. Every required property must point at a claim, `not_found` (with
+   a note) when the document doesn't give it. Optional properties: give them when the document does; if the user
+   asked for one and it isn't there, use a `not_found` claim; otherwise leave it out (the program's default
+   applies). `not_found` and `not_applicable` values are left out of the YAML.
+7. Values must be in the target's units: convert (`"computed": true` + a note with the formula) when the
+   document uses another unit.
+8. Enum values that name a model or method are a modelling choice, not a reading. Use one only when the document
+   gives a basis for it: cite that text, set `"interpreted": true` and explain the mapping in the note.
+   Otherwise use `not_found` and say what is missing. Never pick a modelling choice silently.
+9. `null` is a real value only where the property's schema allows it and its description says what null means
+   (e.g. "null = no limit"). Use it only when the document says that, cite the words, and add a note. It is
+   different from `not_found`.
+10. Checks (step 5) need `"for": "<record type>"`, and their identifiers are that type's property names:
+    `{ "id": "alt_order", "for": "sim#/$defs/orbit", "expr": "perigee_km <= apogee_km" }`.
+
+```json
+{
+  "targets": [{ "id": "sim", "schema": "targets/sim.schema.json" }],
+  "claims": [
+    { "id": "st.name", "field": "station.name", "value": "North", "sources": [{ "words": "p2:10", "quote": "North" }] },
+    { "id": "st.alt", "field": "station.altitude_km", "value": 1.2, "computed": true, "note": "1200 m → km.",
+      "sources": [{ "words": "p2:14-15", "quote": "1200 m" }] },
+    { "id": "ant.gain", "field": "antenna.gain_dBi", "value": 38, "sources": [{ "words": "p2:20-21", "quote": "38 dBi" }] }
+  ],
+  "records": [
+    { "id": "north", "label": "North station", "type": "sim#/$defs/station",
+      "values": { "name": "st.name", "altitude_km": "st.alt" }, "children": { "antenna": "north-ant" } },
+    { "id": "north-ant", "label": "North antenna", "type": "sim#/$defs/antenna", "values": { "gain_dBi": "ant.gain" } }
+  ],
+  "outputs": [{ "id": "north", "record": "north" }]
+}
+```
+
+`validate` builds each output and checks it against its type in the target schema. `OUTPUT <id>: …` lines mean
+the output is not a complete object for the program, usually a required value that is `not_found`. They don't
+fail validation and they are not yours to "fix": never invent a value to complete an output. Report them to the
+user.
+
 ## 4. Write `extractions/<slug>/extraction.json`
 
 The file has three layers (full schema in `$AIX_REPO/schema/extraction.schema.json`):
@@ -279,7 +341,7 @@ values often catch it. Add a top-level `"checks"` array to `extraction.json`:
 ]
 ```
 
-- `id` (unique) and `expr` are required. Optional keys: `name`; `when`, a guard that skips the check while
+- `id` (unique) and `expr` are required (and `for`, with targets: step 3b). Optional keys: `name`; `when`, a guard that skips the check while
   it is false; `tolerance` for `==` and `!=` (default 1e-9); `note`; and `sources`, cited and checked like
   any other source.
 - Each check runs once per record. Identifiers are field ids, with a dot path into ranges (`.min`, `.max`)
@@ -310,7 +372,8 @@ Statuses belong to claims, and a record's values inherit them. `validate` comput
 | `not_found` (declared) | You looked and did not find the value. The note says what you looked for. |
 | `not_applicable` (declared) | The document says the value does not apply to this record. Cite where (step 3). |
 
-Structural errors include undeclared fields, a record missing a field, unknown claim or context ids,
+Structural errors include undeclared fields, a record missing a field (with targets: a required property),
+a record type or child of the wrong type, unknown claim or context ids,
 duplicate claims, claims taking different values from the same words without notes, invalid field schemas
 or units, and invalid checks. Fix every structural error and every `flagged` value, and re-run until it
 prints "Validation passed". A quote mismatch usually means you cited the wrong cell, so re-read the page
@@ -336,7 +399,12 @@ Tell the user:
   them as "changed" and a person has to review them again) and which rejected ones you fixed;
 - how to use the data: `ai-extractor export <slug> [--format csv|schema]` gives typed JSON by default, and
   `schema` gives a JSON Schema of that JSON for generating pydantic or TypeScript types. The viewer also
-  has JSON, CSV and Schema buttons;
+  has JSON, CSV and Schema buttons. With targets (step 3b): `export <slug> --format yaml` writes the outputs,
+  the viewer opens in a *YAML* view, and any `OUTPUT` lines from `validate` should be listed. To get the
+  program's complete input file, a person writes an assemble file (the run settings plus `{ $from: <slug>,
+  output: <id> }` where an output goes) and runs `ai-extractor assemble <file>`. It refuses values nobody has
+  confirmed in the viewer. Don't write the assemble file unless the user asks, and never pass
+  `--allow-unreviewed` on their behalf without saying so;
 - how to review it: run `ai-extractor serve` if it is on the PATH, otherwise `node <$AIX_REPO expanded>/bin/ai-extractor.js serve`
   from the project directory, which opens http://127.0.0.1:4317/. Without Node, reviewers can use Docker
   from the project directory: `docker run --rm -p 127.0.0.1:4317:4317 -v "$PWD/extractions:/extractions"

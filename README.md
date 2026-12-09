@@ -166,6 +166,63 @@ and each value is nullable. Use it to generate types, for example
 `unit` is an annotation keyword, so a strict validator needs it registered (Ajv: `addKeyword("unit")`).
 The viewer has JSON/CSV/Schema buttons too.
 
+### Target documents (a program's input file)
+
+When the data feeds a program whose input has a JSON Schema (a simulator's parameter file, say), an extraction can
+fill that schema directly instead of declaring its own fields. Copy the schema into the extraction folder and
+type the records with its object types:
+
+```jsonc
+{
+  "targets": [{ "id": "sharc", "schema": "targets/ngso2gso_params.schema.json" }],
+  "claims": [{ "id": "8a.incl", "field": "orbit.inclination_deg", "value": 53, "sources": [/* … */] }, /* … */],
+  "records": [
+    { "id": "sys", "label": "System", "type": "sharc#/$defs/ngso_system",
+      "values": { "label": "…", "n_co_channel": "…" }, "children": { "orbits": ["shell-a"] } },
+    { "id": "shell-a", "label": "Shell A", "type": "sharc#/$defs/orbit", "values": { "inclination_deg": "8a.incl" } }
+  ],
+  "outputs": [{ "id": "ngso", "record": "sys" }]
+}
+```
+
+- A record's fields are its type's non-object properties, with the target's own schema and description. Claims
+  name them `<type>.<property>`. Object properties are child records, so records form trees, and `outputs` name
+  the roots.
+- The target's `required` decides what a record must give. `not_found` / `not_applicable` values are left out of
+  the output. `null` is a real value where the target allows it (with a note). Checks take `"for": "<type>"`.
+- `validate` builds every output and checks it against its type (`OUTPUT` lines when the document doesn't give a
+  complete object). The viewer opens in a **YAML** view: the output as the program reads it, with each value line
+  marked, linked to its source and reviewable like any other row. `export --format yaml` writes it.
+- One PDF fills only the parts it describes. The whole input file is put together by `assemble`, from a file a
+  person writes, which holds the run settings no document gives:
+
+```yaml
+# usasat.assemble.yaml
+target: https://sharc.local/schemas/ngso2gso_params.schema.json   # the target's $id
+document:
+  ngso2gso:
+    version: 2
+    scenario_name: usasat
+    seed: 125
+    ngso_systems:
+      - $from: usasat-ngso-8                     # an extraction's output
+        output: ngso
+        set:                                     # values no document gives, from a person
+          - { path: /orbits/0/phasing_deg, value: 71.09, note: "Provided by the user (ITU filing)." }
+    gso_links: [ … ]
+```
+
+`set` fills only places the output leaves out (JSON Pointer into the output); it never overrides an extracted
+value. Its `note` is required and is written as a comment above the value in the built file.
+
+```sh
+npx ai-extractor assemble usasat.assemble.yaml --out usasat.yaml   # --allow-unreviewed for a draft
+```
+
+`assemble` validates the result against the target schema and adds a provenance comment above every block it
+fills. It refuses flagged, incorrect and changed-since-review values and invalid outputs, and also values nobody
+has confirmed yet, unless `--allow-unreviewed` is passed (the file then says so in its header).
+
 ### Frozen HTML review
 
 ```sh
@@ -187,6 +244,7 @@ extractions/<slug>/
   words.json        word index with boxes (prepare)
   text/page-NNN.txt AI-readable pages with word IDs (prepare)
   extraction.json   AI output: contexts, claims (values + citations), records → claims (schema/extraction.schema.json)
+  targets/          copies of target JSON Schemas (extractions with "targets")
   review.json       resolved boxes + statuses (validate; the viewer recomputes it on every load)
   audit.jsonl       human review log, append-only, written only by the viewer (keep it; commit it if you commit extractions)
 ```

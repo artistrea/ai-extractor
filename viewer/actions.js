@@ -43,7 +43,8 @@ const readOnly = (attr, api) => (api.session.readOnly ? 'read-only viewer' : nul
 const shared = (attr) => attr.sharedWith?.length ?? 0;
 
 function verdictEvent(attr, which, verdict, comment) {
-  const target = which === 'claim' ? { claim: attr.claim } : { use: { record: attr.recordId, field: attr.id } };
+  // `field`: rows of the YAML view are proxies whose `id` is "<record>/<field>" (see yamlDocs in review.js)
+  const target = which === 'claim' ? { claim: attr.claim } : { use: { record: attr.recordId, field: attr.field ?? attr.id } };
   return { type: 'verdict', target, fingerprint: attr.fingerprints[which], verdict, comment };
 }
 const claimEvent = (claim, verdict, comment) => ({ type: 'verdict', target: { claim: claim.id }, fingerprint: claim.fingerprint, verdict, comment });
@@ -469,6 +470,7 @@ export const SCREEN_KEYS = [
   { keys: ['↑', '↓'], name: 'previous / next', bind: ['ArrowUp', 'ArrowDown', 'j', 'k'] },
   { keys: ['U'], name: 'next to review', bind: ['u'] },
   { keys: ['[', ']'], name: 'previous / next record', bind: ['[', ']'], views: ['record'] },
+  { keys: ['[', ']'], name: 'previous / next output', bind: ['[', ']'], views: ['yaml'] },
   { keys: ['M'], name: 'actions menu', bind: ['m'] },
   { keys: ['Esc'], name: 'deselect', bind: ['Escape'] },
   { keys: ['+', '−', '0'], name: 'zoom', bind: ['+', '=', '-', '0'] },
@@ -477,7 +479,7 @@ export const SCREEN_KEYS = [
 
 const flatten = (list) => ACTIONS.flatMap((action) => (action[list] ?? []).map((item) => ({ ...item, action: action.id })));
 /** Every menu item per view, flattened, with its action (registry order = menu order). */
-export const MENU_ITEMS = { record: flatten('items'), source: flatten('claimItems') };
+export const MENU_ITEMS = { record: flatten('items'), source: flatten('claimItems'), yaml: flatten('items') };
 
 // Catch shortcut clashes as soon as a new action is registered.
 for (const [view, items] of Object.entries(MENU_ITEMS)) {

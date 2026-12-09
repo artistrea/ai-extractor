@@ -118,6 +118,20 @@ Decisions made with the user while planning; keep them unless the user changes t
   an unknown import makes the export throw). The viewer reads server-or-frozen data only through `viewer/data.js`
   (`frozen`, `loadReview`, `loadSession`, `pdfSource`, `exportHref`). From file:// Chrome refuses the blob worker and
   pdf.js uses its fake (main-thread) worker; expected.
+- **Target documents** (phase 1 of `docs/plans/2026-11-11-target-documents.md` done 2026-11-11; for SHARC's
+  `ngso2gso` YAML inputs). User decisions: output = the program's real input file (nested, valid against its own
+  JSON Schema), one PDF per extraction that fills only the parts it has (`$defs`), several outputs per extraction,
+  run settings live in a separate `assemble` file (phase 4). `targets: [{ id, schema }]` (copy in the extraction
+  folder) replaces `fields`; records have `type: "<target>#<pointer>"`, `values` keyed by property, `children` for
+  object properties; fields come from the type (`src/targets.js`, id `<short type>.<property>`); `required` decides
+  coverage; checks need `for`. Phases 2–4 (2026-11-12): `src/outputs.js` builds outputs (not_found/n.a. left out,
+  explicit `null` is a value where the target allows it, needs a note), Ajv against the type (`targetValidator`;
+  `strictRequired` off for whole targets only), YAML + line map, `export --format yaml`; viewer *YAML* view (rows =
+  attribute proxies with id `<record>/<field>`); `src/assemble.js` + `assemble` CLI (user decision: every value must
+  be human-confirmed unless `--allow-unreviewed`; flagged/rejected/outdated/invalid always refused). Skill step 3b.
+  `set: [{ path, value, note }]` next to `$from` (2026-11-12, user request: values in no document, e.g. SHARC orbit
+  phasing): JSON Pointer into the output, fills only what the output leaves out (never overrides an extracted value),
+  note required and written as a YAML comment; the whole document is still validated against the target.
 - pdf.js 6 removed `PageViewport.convertToViewportRectangle`; use `convertToViewportPoint` on two corners.
 - **Values are typed** (user request, 2026-11-02: string values would need another stochastic pass
   before use in simulations). `extraction.json` declares `fields` once as `{ id, name, description?, unit?, schema }`;

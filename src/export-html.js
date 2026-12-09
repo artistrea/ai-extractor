@@ -11,6 +11,7 @@
 //                                   (viewer/data.js) instead of calling the server.
 // Blob URLs can't resolve relative imports, so the viewer's imports are rewritten to bare names here.
 
+import { assembledFor } from './assemble.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -19,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { PDFJS_DIR } from './pdf.js';
 import { FILES, extractionDir, readJson } from './store.js';
 import { exportData, exportCsv, exportSchema } from './export.js';
+import { exportYaml } from './outputs.js';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const VIEWER_DIR = path.join(SRC_DIR, '..', 'viewer');
@@ -30,6 +32,7 @@ const PREFIX = 'ai-extractor/';
  * @returns {Promise<string>} the HTML document
  */
 export async function exportHtml({ root, slug, review, exportedBy = null, now = new Date() }) {
+  if (review.targets && !review.assembled) review = { ...review, assembled: await assembledFor(root, slug, review) };
   const pdf = await fs.readFile(path.join(extractionDir(root, slug), FILES.pdf));
   const pkg = await readJson(path.join(SRC_DIR, '..', 'package.json'));
 
@@ -55,8 +58,10 @@ export async function exportHtml({ root, slug, review, exportedBy = null, now = 
     review: gz(JSON.stringify(review)),
     exports: {
       json: gz(JSON.stringify(exportData(review), null, 2) + '\n'),
-      csv: gz(exportCsv(review)),
-      'schema.json': gz(JSON.stringify(exportSchema(review), null, 2) + '\n'),
+      // per-field tables only exist for flat extractions (not with "targets")
+      ...(review.targets
+        ? { yaml: gz(exportYaml(review)) }
+        : { csv: gz(exportCsv(review)), 'schema.json': gz(JSON.stringify(exportSchema(review), null, 2) + '\n') }),
     },
   };
 
